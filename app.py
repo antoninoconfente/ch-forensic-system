@@ -91,6 +91,7 @@ from ui.detail_discipline import (
     render_detected_gemstones_block,
     render_forensic_gemstones_status,
     render_expert_evidence_proactive_panel,
+    render_reactive_expert_requests_panel,
     render_gemology_calculator,
     render_gemology_empty_state,
     render_jewelry_cad_laboratory,
@@ -114,6 +115,7 @@ from utils.rfi_workflow import (
     clear_rfi_pause_from_metadata,
 )
 from utils.user_notify import notify_ai_error, notify_ai_errors
+from utils.nicegui_lifecycle import is_ui_alive, safe_dialog_close, safe_ui_classes, safe_ui_set_text
 from utils.markdown_format import renumber_markdown_headers
 from utils.parsers import (
     _auto_seed_gemology_from_dictamen,
@@ -1453,10 +1455,7 @@ def index_page():
                             ).classes("text-lg text-center px-6")
 
                         def _safe_close_loading_dialog() -> None:
-                            try:
-                                ai_loading_dialog.close()
-                            except Exception:
-                                pass
+                            safe_dialog_close(ai_loading_dialog)
 
                         async def run_investigation():
                             loading_active = False
@@ -1471,9 +1470,13 @@ def index_page():
                                 ui.notify("Por favor, aporte al menos una evidencia fotográfica válida.", type="warning")
                                 return
 
-                            ai_loading_dialog.open()
-                            status_label.text = "⏳ ANALIZANDO EVIDENCIAS EN SEGUNDO PLANO (SIN DESCONEXIÓN DE SERVIDOR)..."
-                            status_label.classes(remove="hidden")
+                            if is_ui_alive(ai_loading_dialog):
+                                ai_loading_dialog.open()
+                            safe_ui_set_text(
+                                status_label,
+                                "⏳ ANALIZANDO EVIDENCIAS EN SEGUNDO PLANO (SIN DESCONEXIÓN DE SERVIDOR)...",
+                            )
+                            safe_ui_classes(status_label, remove="hidden")
                             loading_active = True
                             try:
                                 spot_info = market_engine.get_metal_spot_prices()
@@ -1558,11 +1561,16 @@ def index_page():
                                 notify_ai_error(str(exc))
                             finally:
                                 if loading_active:
-                                    _safe_close_loading_dialog()
-                                try:
-                                    status_label.classes(add="hidden")
-                                except Exception:
-                                    pass
+                                    if is_ui_alive(ai_loading_dialog):
+                                        try:
+                                            ai_loading_dialog.close()
+                                        except Exception:
+                                            pass
+                                if not getattr(status_label, "is_deleted", False):
+                                    try:
+                                        status_label.classes(add="hidden")
+                                    except Exception:
+                                        pass
     
                         with ui.row().classes("w-full justify-end pt-2"):
                             editorial_button("EJECUTAR INVESTIGACIÓN Y TASACIÓN", on_click=run_investigation)
@@ -1973,7 +1981,7 @@ def index_page():
                             "⏸️ Tasación pausada: el Laboratorio requiere datos físicos.</p>"
                             "<p class='m-0 mt-2 text-[#625E57] text-sm'>"
                             "Responda en <strong>Mesa de Auditoría → Resolución de dudas activas</strong> "
-                            "(pestaña II) y pulse «Actualizar Expediente y Recalcular».</p></div>"
+                            "(pestaña II) y pulse «Responder y Recalcular».</p></div>"
                         )
                     ui.html("<span class='micro-coord'>LECTURA PERICIAL — SIN EDICIÓN</span>")
                     ui.markdown(categorized.get("sintesis") or dictamen_text).classes(
@@ -2021,83 +2029,43 @@ def index_page():
                         files_out=historia_files,
                     )
 
-                    ui.html("<span class='micro-coord mt-2'>/// RESOLUCIÓN DE DUDAS ACTIVAS (CANAL REACTIVO)</span>")
-                    if awaiting_rfi and pending_actionable:
-                        ui.html(
-                            "<div class='w-full p-3 border border-[#8c6d28] bg-[#FFF8E8] mb-2'>"
-                            "<p class='m-0 text-[#141413] text-sm'>"
-                            f"⏸️ <strong>{len(pending_actionable)} petición(es)</strong> del laboratorio esperan "
-                            "respuesta y evidencia. Complete los campos inferiores.</p></div>"
+                    async def _respond_rfi_and_recalculate(answers_dict, mesa_files_mem):
+                        historia_answers = {
+                            q: (w.value or "") for q, w in historia_widgets.items()
+                        }
+                        updated = await run.io_bound(
+                            commit_ficha_answers,
+                            case_id,
+                            folder_path,
+                            ficha,
+                            pending_q,
+                            answers_dict,
+                            mesa_files_mem,
+                            historia_answers,
+                            historia_files,
                         )
-                    mesa_files_mem: dict[int, tuple[str, bytes]] = {}
-                    mesa_widgets: dict = {}
-                    if not pending_actionable:
-                        ui.html(
-                            "<p class='micro-coord text-[#625E57] m-0'>"
-                            "No hay peticiones pendientes del perito en este expediente.</p>"
-                        )
-                    else:
-                        for idx, rec in enumerate(pending_actionable):
-                            user_prompt = str(rec.get("user_prompt", "") or "").strip()
-                            request_type = str(
-                                rec.get("request_type", "verificacion_visual") or "verificacion_visual"
-                            )
-                            if not user_prompt:
-                                continue
-                            prior_answer = (ficha.get("question_answers") or {}).get(user_prompt, "")
-                            with ui.column().classes("question-card w-full gap-2"):
-                                ui.html(
-                                    f"<p class='m-0 text-[#141413] leading-relaxed'>"
-                                    f"<strong>{html.escape(to_roman(idx))}.</strong> "
-                                    f"{html.escape(user_prompt)}</p>"
-                                )
-                                opts = _choice_options(user_prompt)
-                                placeholder = (
-                                    "Indique la medida en mm o gramos…"
-                                    if request_type == "necesita_medida"
-                                    else "Describa lo observado o aporte el dato solicitado…"
-                                )
-                                if opts:
-                                    mesa_widgets[idx] = ui.select(
-                                        opts,
-                                        value=prior_answer if prior_answer in opts else "",
-                                        label="Respuesta",
-                                    ).classes("w-full")
-                                else:
-                                    mesa_widgets[idx] = ui.textarea(
-                                        label="Respuesta",
-                                        value=prior_answer or "",
-                                        placeholder=placeholder,
-                                    ).props("autogrow").classes("w-full")
+                        if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
+                            return updated
+                        state["last_dictamen"] = updated
+                        ui.notify("Respuestas enviadas y tasación recalculada", type="positive")
+                        refresh_ui()
+                        return updated
 
-                                def make_mesa_up(i):
-                                    async def _up(e):
-                                        fname, fbytes = await _extract_upload_bytes(e)
-                                        if fbytes:
-                                            mesa_files_mem[i] = (fname, fbytes)
-                                            ui.notify("Evidencia asociada a esta petición", type="positive")
-                                    return _up
+                    render_reactive_expert_requests_panel(
+                        pending_actionable=pending_actionable,
+                        question_answers=ficha.get("question_answers") or {},
+                        choice_options_for=_choice_options,
+                        can_submit=can_save_expedient(),
+                        on_respond_recalculate=_respond_rfi_and_recalculate,
+                    )
 
-                                upload_label = (
-                                    "Subir foto solicitada"
-                                    if request_type == "necesita_foto"
-                                    else "Foto de detalle opcional"
-                                )
-                                ui.upload(
-                                    label=upload_label,
-                                    auto_upload=True,
-                                    on_upload=make_mesa_up(idx),
-                                ).props("accept=.jpg,.jpeg,.png,.webp flat").classes("w-full editorial-uploader")
-
-                    if can_save_expedient() and (pending_actionable or historia_widgets):
-                        mesa_status = ui.label("").classes("micro-coord text-[#8c6d28] hidden")
-
-                        async def submit_mesa_master() -> None:
-                            mesa_status.text = (
-                                "⏳ ACTUALIZANDO EXPEDIENTE Y RECALCULANDO PERITAJE…"
-                            )
-                            mesa_status.classes(remove="hidden")
-                            answers_dict = {i: (w.value or "") for i, w in mesa_widgets.items()}
+                    if (
+                        can_save_expedient()
+                        and has_historial
+                        and not pending_actionable
+                        and historia_widgets
+                    ):
+                        async def _submit_historia_only() -> None:
                             historia_answers = {
                                 q: (w.value or "") for q, w in historia_widgets.items()
                             }
@@ -2106,9 +2074,9 @@ def index_page():
                                 case_id,
                                 folder_path,
                                 ficha,
-                                pending_q,
-                                answers_dict,
-                                mesa_files_mem,
+                                [],
+                                {},
+                                {},
                                 historia_answers,
                                 historia_files,
                             )
@@ -2116,14 +2084,13 @@ def index_page():
                                 ui.notify(str(updated), type="negative")
                                 return
                             state["last_dictamen"] = updated
-                            ui.notify("Expediente actualizado y peritaje recalculado", type="positive")
+                            ui.notify("Historial actualizado y peritaje recalculado", type="positive")
                             refresh_ui()
 
                         ui.button(
-                            "Actualizar Expediente y Recalcular",
-                            on_click=submit_mesa_master,
+                            "Actualizar historial y Recalcular",
+                            on_click=_submit_historia_only,
                         ).props("color=primary").classes("w-full mt-4")
-                        mesa_status
                     elif (pending_actionable or has_historial) and not can_save_expedient():
                         ui.html(
                             "<p class='micro-coord text-[#625E57] m-0'>"
