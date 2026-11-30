@@ -573,11 +573,11 @@ class TaxonomyGuess(BaseModel):
 class MarketComparable(BaseModel):
     model_config = LLM_RESPONSE_CONFIG
 
-    source: str = ""
-    title: str = ""
-    price_estimate: str = ""
-    similarity_or_relevance: str = ""
-    notes: str = ""
+    source: str = Field(default="", description="Origen: CH_GALLERY, web, subasta, catálogo…")
+    title: str = Field(default="", description="Título breve del comparable.")
+    price_estimate: str = Field(default="", description="Precio o banda en prosa (ej. ~12.500 EUR).")
+    similarity_or_relevance: str = Field(default="", description="Por qué es comparable en prosa.")
+    notes: str = Field(default="", description="Notas adicionales en prosa.")
 
 
 class MarketValuationReport(BaseModel):
@@ -599,19 +599,54 @@ class MarketValuationReport(BaseModel):
     valuation_currency: str = ""
     acquisition_ceiling: ValuationAmount = ""
     demand_trend: str = ""
-    internal_precedents_used: list[MarketComparable] = Field(default_factory=list)
-    external_comparables: list[MarketComparable] = Field(default_factory=list)
+    internal_precedents_used: list[MarketComparable] = Field(
+        default_factory=list,
+        description=(
+            "Lista de precedentes usados. IMPORTANTE: No devuelvas strings. Debes devolver una lista de objetos "
+            "JSON válidos con la estructura de MarketComparable (source, title, price_estimate, "
+            "similarity_or_relevance, notes)."
+        ),
+    )
+    external_comparables: list[MarketComparable] = Field(
+        default_factory=list,
+        description=(
+            "Comparables externos. IMPORTANTE: No devuelvas strings; solo objetos MarketComparable válidos."
+        ),
+    )
     pricing_rationale: str = ""
     global_audit_trail: list[str] = Field(
         default_factory=list,
         description="CAJA NEGRA: Documenta aquí todas tus decisiones técnicas y de mercado.",
     )
 
+    @staticmethod
+    def _coerce_comparable_list(raw) -> list[dict]:
+        if not isinstance(raw, list):
+            return []
+        out: list[dict] = []
+        for item in raw:
+            if isinstance(item, dict):
+                out.append(item)
+            elif isinstance(item, str) and item.strip():
+                text = item.strip()
+                out.append(
+                    {
+                        "source": "CH_GALLERY",
+                        "title": text[:240],
+                        "price_estimate": "",
+                        "similarity_or_relevance": text,
+                        "notes": "",
+                    }
+                )
+        return out
+
     @model_validator(mode="before")
     @classmethod
     def normalize_llm_valuation_aliases(cls, data):
         if not isinstance(data, dict):
             return data
+        for key in ("internal_precedents_used", "external_comparables"):
+            data[key] = cls._coerce_comparable_list(data.get(key))
         pairs = (
             ("valuation_low", "estimated_value_low"),
             ("valuation_high", "estimated_value_high"),

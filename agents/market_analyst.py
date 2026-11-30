@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from agents.council_prompts import (
     GLOBAL_AUDIT_TRAIL_JSON_HINT,
     MARKET_CASCADE_STRATEGY_DIRECTIVE,
+    MARKET_COMPARABLE_STRUCTURE_DIRECTIVE,
     MARKET_FORENSIC_HYPOTHESIS_ALIGNMENT_DIRECTIVE,
     MARKET_JSON_PROSE_DIRECTIVE,
     MARKET_PRICE_ANCHOR_DIRECTIVE,
@@ -110,6 +111,7 @@ class MarketIntelligenceAgent:
             "Devuelve SOLO JSON válido MarketValuationReport. "
             "internal_precedents_used debe basarse en los precedentes internos suministrados (source='CH_GALLERY'). "
             "external_comparables en señales web/catálogo. Si no hay precedentes internos, deja la lista vacía sin error.\n\n"
+            f"{MARKET_COMPARABLE_STRUCTURE_DIRECTIVE}\n\n"
             f"{MODO_AUDITOR_MARKET_DIRECTIVE}\n\n"
             f"{MARKET_JSON_PROSE_DIRECTIVE}\n\n"
             f"{PRECEDENTS_NATURAL_LANGUAGE_DIRECTIVE}\n\n"

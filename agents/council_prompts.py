@@ -27,6 +27,17 @@ PROHIBIDO FORMATO JSON: Nunca devuelvas código, llaves { }, corchetes de listas
 (pricing_rationale, demand_trend, similarity_or_relevance, notes en comparables, price_estimate). Redacta siempre en prosa profesional en español.
 """
 
+MARKET_COMPARABLE_STRUCTURE_DIRECTIVE = """
+ESTRUCTURA OBLIGATORIA DE COMPARABLES (JSON):
+Los campos internal_precedents_used y external_comparables son LISTAS DE OBJETOS, nunca strings sueltos.
+Cada elemento debe ser un objeto MarketComparable con estas claves:
+  source, title, price_estimate, similarity_or_relevance, notes (todas string en prosa).
+Ejemplo válido (un ítem):
+  {"source": "CH_GALLERY", "title": "Anillo art déco esmeralda", "price_estimate": "~18.000 EUR",
+   "similarity_or_relevance": "Misma casa y época", "notes": "Precedente de galería CH"}
+PROHIBIDO: ["texto suelto", "otra cadena"] — eso invalida el informe.
+"""
+
 PRECEDENTS_NATURAL_LANGUAGE_DIRECTIVE = """
 FILTRO DE METADATOS (precedentes internos):
 Tienes terminantemente prohibido imprimir variables de código, IDs de base de datos (case_id, uuid), métricas de similitud (sim=, 0.790, similarity)
