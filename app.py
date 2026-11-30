@@ -113,6 +113,7 @@ from utils.rfi_workflow import (
     apply_rfi_pause_to_metadata,
     case_awaiting_expert,
     clear_rfi_pause_from_metadata,
+    resolve_rfi_workflow_state,
 )
 from utils.user_notify import notify_ai_error, notify_ai_errors
 from utils.nicegui_lifecycle import (
@@ -1068,13 +1069,13 @@ def commit_ficha_answers(
         stored["expert_evidence"] = extras.get("expert_evidence") or stored.get("expert_evidence") or []
     from utils.expedient_workflow import apply_expedient_state_transition
 
+    stored = resolve_rfi_workflow_state(
+        stored,
+        dictamen_text=updated,
+        force_paused=bool(investigation.get("rfi_paused")),
+    )
     stored = apply_expedient_state_transition(stored, updated)
     stored.pop("pending_rfi", None)
-    if investigation.get("rfi_paused"):
-        stored = apply_rfi_pause_to_metadata(stored, forensic_report=stored.get("forensic_report"))
-    elif str(stored.get("status") or "").lower() == "awaiting_expert":
-        stored["status"] = "draft"
-        stored["workflow_state"] = WORKFLOW_PROCESSING
     if str(extras.get("suggested_status") or investigation.get("suggested_status") or "").lower() == "dictaminado":
         stored["status"] = "dictaminado"
     _preserve_draft_status_on_update(stored, case_id)
@@ -1827,6 +1828,7 @@ def index_page():
         render_top_bar(f"REF // {case_id}")
 
         awaiting_rfi = case_awaiting_expert(case_metadata)
+        rfi_processing = bool(state.get("detail_rfi_processing"))
 
         archive_label, archive_variant = _case_archive_state(case_id, case_metadata)
         needs_archive = _case_needs_archive(case_id, case_metadata)
@@ -1881,7 +1883,14 @@ def index_page():
                         ui.html(f"<span class='editorial-serif text-xl'>{html.escape(val_info['auction'])}</span>")
                 with ui.column().classes("items-end gap-0"):
                     ui.html("<span class='micro-coord'>VALOR DE MERCADO SECUNDARIO</span>")
-                    if awaiting_rfi:
+                    if rfi_processing:
+                        with ui.row().classes("items-center gap-2"):
+                            ui.spinner("dots", size="sm", color="grey-8")
+                            ui.html(
+                                "<span class='editorial-serif text-xl text-[#625E57]'>"
+                                "Procesando…</span>"
+                            )
+                    elif awaiting_rfi:
                         ui.html(
                             "<span class='editorial-serif text-2xl text-[#8c6d28]'>⏸ Pausada</span>"
                         )
@@ -2091,36 +2100,54 @@ def index_page():
                         )
 
                     async def _respond_rfi_and_recalculate(answers_by_prompt, mesa_files_by_prompt):
-                        answers_dict = {
-                            i: str(answers_by_prompt.get(q, "") or "")
-                            for i, q in enumerate(pending_q)
-                        }
-                        files_dict = {
-                            i: mesa_files_by_prompt[q]
-                            for i, q in enumerate(pending_q)
-                            if mesa_files_by_prompt.get(q)
-                        }
-                        historia_answers = {
-                            q: (w.value or "") for q, w in historia_widgets.items()
-                        }
-                        updated = await run.io_bound(
-                            commit_ficha_answers,
-                            case_id,
-                            folder_path,
-                            ficha,
-                            pending_q,
-                            answers_dict,
-                            files_dict,
-                            historia_answers,
-                            historia_files,
-                        )
+                        state["detail_rfi_processing"] = True
+                        refresh_ui()
+                        updated = ""
+                        try:
+                            answers_dict = {
+                                i: str(answers_by_prompt.get(q, "") or "")
+                                for i, q in enumerate(pending_q)
+                            }
+                            files_dict = {
+                                i: mesa_files_by_prompt[q]
+                                for i, q in enumerate(pending_q)
+                                if mesa_files_by_prompt.get(q)
+                            }
+                            historia_answers = {
+                                q: (w.value or "") for q, w in historia_widgets.items()
+                            }
+                            updated = await run.io_bound(
+                                commit_ficha_answers,
+                                case_id,
+                                folder_path,
+                                ficha,
+                                pending_q,
+                                answers_dict,
+                                files_dict,
+                                historia_answers,
+                                historia_files,
+                            )
+                        finally:
+                            state["detail_rfi_processing"] = False
                         if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
+                            refresh_ui()
                             return updated
+                        state["last_dictamen"] = updated
+                        stored = get_case_view_model(case_id) or {}
+                        stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
+                        if case_id in _DRAFT_CASES:
+                            _DRAFT_CASES[case_id] = stored
+                        elif get_case(case_id):
+                            _finalize_cloud_case(
+                                case_id,
+                                stored,
+                                updated,
+                                list(stored.get("evidence_urls") or evidence_paths),
+                            )
                         safe_ui_notify(
                             "Respuestas enviadas y tasación recalculada",
                             type="positive",
                         )
-                        state["last_dictamen"] = updated
                         refresh_ui()
                         return updated
 
@@ -2140,28 +2167,45 @@ def index_page():
                         and historia_widgets
                     ):
                         async def _submit_historia_only() -> None:
-                            historia_answers = {
-                                q: (w.value or "") for q, w in historia_widgets.items()
-                            }
-                            updated = await run.io_bound(
-                                commit_ficha_answers,
-                                case_id,
-                                folder_path,
-                                ficha,
-                                [],
-                                {},
-                                {},
-                                historia_answers,
-                                historia_files,
-                            )
+                            state["detail_rfi_processing"] = True
+                            refresh_ui()
+                            try:
+                                historia_answers = {
+                                    q: (w.value or "") for q, w in historia_widgets.items()
+                                }
+                                updated = await run.io_bound(
+                                    commit_ficha_answers,
+                                    case_id,
+                                    folder_path,
+                                    ficha,
+                                    [],
+                                    {},
+                                    {},
+                                    historia_answers,
+                                    historia_files,
+                                )
+                            finally:
+                                state["detail_rfi_processing"] = False
                             if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
                                 safe_ui_notify(str(updated), type="negative")
+                                refresh_ui()
                                 return
+                            state["last_dictamen"] = updated
+                            stored = get_case_view_model(case_id) or {}
+                            stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
+                            if case_id in _DRAFT_CASES:
+                                _DRAFT_CASES[case_id] = stored
+                            elif get_case(case_id):
+                                _finalize_cloud_case(
+                                    case_id,
+                                    stored,
+                                    updated,
+                                    list(stored.get("evidence_urls") or evidence_paths),
+                                )
                             safe_ui_notify(
                                 "Historial actualizado y peritaje recalculado",
                                 type="positive",
                             )
-                            state["last_dictamen"] = updated
                             refresh_ui()
 
                         ui.button(

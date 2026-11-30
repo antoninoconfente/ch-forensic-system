@@ -19,12 +19,9 @@ def should_pause_for_forensic_rfi(metadata: dict, *, alerts_text: str = "") -> b
 
 
 def case_awaiting_expert(metadata: dict | None) -> bool:
+    """True solo si hay peticiones RFI reales sin resolver (ignora flags obsoletos en BD)."""
     meta = dict(metadata or {})
     meta.pop("pending_rfi", None)
-    if str(meta.get("workflow_state") or "").upper() == WORKFLOW_AWAITING_EXPERT:
-        return True
-    if str(meta.get("status") or "").lower() == "awaiting_expert":
-        return True
     dictamen = str(meta.get("dictamen_text") or "")
     return should_pause_for_forensic_rfi(meta, alerts_text=dictamen)
 
@@ -53,6 +50,20 @@ def clear_rfi_pause_from_metadata(metadata: dict) -> dict:
     if str(meta.get("status") or "").lower() == "awaiting_expert":
         meta["status"] = "draft"
     return meta
+
+
+def resolve_rfi_workflow_state(
+    metadata: dict,
+    *,
+    dictamen_text: str = "",
+    force_paused: bool = False,
+) -> dict:
+    """Sincroniza workflow_state/status con dudas pendientes reales (despierta o pausa)."""
+    meta = dict(metadata or {})
+    text = dictamen_text or meta.get("dictamen_text") or ""
+    if force_paused or should_pause_for_forensic_rfi(meta, alerts_text=text):
+        return apply_rfi_pause_to_metadata(meta, forensic_report=meta.get("forensic_report"))
+    return clear_rfi_pause_from_metadata(meta)
 
 
 def build_rfi_pause_dictamen(

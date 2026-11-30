@@ -43,13 +43,28 @@ def apply_expedient_state_transition(metadata: dict, dictamen_text: str = "") ->
     status = str(meta.get("status") or "").lower()
     if status in FORMAL_ARCHIVE_STATUSES:
         return meta
-    if case_awaiting_expert(meta) or str(meta.get("workflow_state") or "").upper() == WORKFLOW_AWAITING_EXPERT:
-        meta.setdefault("workflow_state", WORKFLOW_AWAITING_EXPERT)
-        return meta
 
     text = dictamen_text or meta.get("dictamen_text") or ""
     alerts, _ = parse_dictamen_sections(text)
     pending = pending_actionable_requests(meta, alerts)
+
+    if pending:
+        try:
+            from utils.rfi_workflow import WORKFLOW_AWAITING_EXPERT, apply_rfi_pause_to_metadata
+
+            return apply_rfi_pause_to_metadata(meta, forensic_report=meta.get("forensic_report"))
+        except ImportError:
+            meta["workflow_state"] = WORKFLOW_AWAITING_EXPERT
+            meta["status"] = "awaiting_expert"
+            return meta
+
+    try:
+        from utils.rfi_workflow import clear_rfi_pause_from_metadata
+
+        meta = clear_rfi_pause_from_metadata(meta)
+    except ImportError:
+        if str(meta.get("workflow_state") or "").upper() == WORKFLOW_AWAITING_EXPERT:
+            meta["workflow_state"] = WORKFLOW_EN_EVALUACION
     market = meta.get("market_valuation_report") or {}
 
     if not pending and market_valuation_is_computed(market):
