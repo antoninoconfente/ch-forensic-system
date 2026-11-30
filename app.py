@@ -911,7 +911,7 @@ def persist_rfi_upload_to_case(
     file_name: str,
     file_bytes: bytes,
 ) -> str:
-    """Guarda evidencia RFI en disco, actualiza expert_requests[].evidence_url y persiste el caso."""
+    """Guarda evidencia RFI en disco, append en expert_requests[].evidence_urls y persiste el caso."""
     from utils.rfi_resolution import patch_expert_request_evidence, write_rfi_evidence_file
 
     if not file_bytes:
@@ -953,14 +953,19 @@ def commit_ficha_answers(
     evidence_folder = os.path.join("data", "temp", "cloud", case_id or "case", "answers")
     os.makedirs(evidence_folder, exist_ok=True)
     new_locals = []
-    evidence_paths_by_prompt: dict[str, str] = {}
+    from utils.rfi_resolution import evidence_urls_for_request, uploads_for_index
+
+    evidence_paths_by_prompt: dict[str, list[str]] = {}
     for item in forensic_expert_requests_from_dict(stored.get("forensic_report") or {}):
         if not isinstance(item, dict):
             continue
         prompt = str(item.get("user_prompt") or "").strip()
-        ev = str(item.get("evidence_url") or "").strip()
-        if prompt and ev:
-            evidence_paths_by_prompt.setdefault(prompt, ev)
+        if not prompt:
+            continue
+        for ev in evidence_urls_for_request(item):
+            evidence_paths_by_prompt.setdefault(prompt, [])
+            if ev not in evidence_paths_by_prompt[prompt]:
+                evidence_paths_by_prompt[prompt].append(ev)
     newly_resolved = list(stored.get("resolved_questions") or [])
     resolved_edits = resolved_edits or {}
     resolved_files = resolved_files or {}
@@ -979,19 +984,22 @@ def commit_ficha_answers(
     for index, question in enumerate(pending_questions):
         answer = answers_by_index.get(index, "")
         answer = answer.strip() if isinstance(answer, str) else ""
-        uploaded_bytes = files_by_index.get(index)
         if _answer_text_present(answer) and question not in newly_resolved:
             newly_resolved.append(question)
-        if uploaded_bytes is not None:
+        q_key = str(question or "").strip()
+        for upload_idx, uploaded_bytes in enumerate(uploads_for_index(files_by_index, index)):
             name, content = uploaded_bytes
             extension = os.path.splitext(name)[1] or ".jpg"
-            destination = os.path.join(evidence_folder, f"evidence_q{index+1}_{os.urandom(2).hex()}{extension}")
+            destination = os.path.join(
+                evidence_folder,
+                f"evidence_q{index+1}_{upload_idx+1}_{os.urandom(2).hex()}{extension}",
+            )
             with open(destination, "wb") as handle:
                 handle.write(content)
             new_locals.append(destination)
-            q_key = str(question or "").strip()
             if q_key:
-                evidence_paths_by_prompt[q_key] = destination
+                evidence_paths_by_prompt.setdefault(q_key, [])
+                evidence_paths_by_prompt[q_key].append(destination)
 
     updated_state = apply_interrogation_update(stored, pending_questions, answers_by_index)
     if resolved_edits:
@@ -2109,7 +2117,7 @@ def index_page():
                                 for i, q in enumerate(pending_q)
                             }
                             files_dict = {
-                                i: mesa_files_by_prompt[q]
+                                i: list(mesa_files_by_prompt.get(q) or [])
                                 for i, q in enumerate(pending_q)
                                 if mesa_files_by_prompt.get(q)
                             }

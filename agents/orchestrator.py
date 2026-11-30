@@ -125,11 +125,15 @@ def apply_user_resolutions_to_forensic_dict(
             continue
         answer = answers_by_index.get(index, "")
         answer = answer.strip() if isinstance(answer, str) else ""
-        ev_path = ev_by_prompt.get(q, "")
+        ev_raw = ev_by_prompt.get(q, "")
+        if isinstance(ev_raw, list):
+            ev_list = [str(p).strip() for p in ev_raw if str(p or "").strip()]
+        else:
+            ev_list = [str(ev_raw).strip()] if str(ev_raw or "").strip() else []
         if _answer_text_present(answer):
             row = {"pregunta_original": q, "respuesta_usuario": answer, "is_resolved": True}
-            if ev_path:
-                row["evidence_url"] = ev_path
+            if ev_list:
+                row["evidence_urls"] = ev_list
             indexed[q] = row
     forensic["preguntas_resueltas"] = list(indexed.values())
     forensic = finalize_expert_requests_after_responses(

@@ -246,10 +246,23 @@ class ActionableRequest(BaseModel):
         default=False,
         description="True cuando el perito respondió (texto y/o evidencia) en Mesa de Auditoría.",
     )
-    evidence_url: str = Field(
-        default="",
-        description="Ruta o URL de evidencia fotográfica asociada a esta petición RFI.",
+    evidence_urls: list[str] = Field(
+        default_factory=list,
+        description="Rutas o URLs de evidencias fotográficas asociadas a esta petición RFI (1:N).",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_evidence_url_list(cls, data):
+        if isinstance(data, dict):
+            urls = data.get("evidence_urls")
+            if not isinstance(urls, list):
+                legacy = str(data.get("evidence_url") or "").strip()
+                data["evidence_urls"] = [legacy] if legacy else []
+            else:
+                data["evidence_urls"] = [str(u).strip() for u in urls if str(u or "").strip()]
+            data.pop("evidence_url", None)
+        return data
 
     @field_validator("internal_reasoning", "user_prompt")
     @classmethod

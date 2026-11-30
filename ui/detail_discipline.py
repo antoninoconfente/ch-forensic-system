@@ -43,6 +43,7 @@ from ui.blueprints import (
 from ui.theme import editorial_button
 from agents.schemas import format_valuation_band
 from utils.nicegui_lifecycle import safe_ui_classes, safe_ui_set_text
+from utils.rfi_resolution import evidence_urls_for_request
 from utils.discipline import (
     forensic_dimensions_dict,
     resolve_mass_grams,
@@ -352,9 +353,9 @@ def render_reactive_expert_requests_panel(
     answers_map = question_answers if isinstance(question_answers, dict) else {}
     ui.html("<span class='micro-coord mt-2'>/// CANAL REACTIVO — DUDAS DEL LABORATORIO</span>")
 
-    mesa_files_mem: dict[str, tuple[str, bytes]] = {}
+    mesa_files_mem: dict[str, list[tuple[str, bytes]]] = {}
     mesa_widgets: dict[str, object] = {}
-    upload_status: dict[str, ui.label] = {}
+    evidence_paths_live: dict[str, list[str]] = {}
 
     if not pending_actionable:
         ui.html(
@@ -395,50 +396,81 @@ def render_reactive_expert_requests_panel(
                         placeholder=placeholder,
                     ).classes("w-full")
 
-                existing_ev = str(rec.get("evidence_url") or "").strip()
-                if existing_ev:
-                    ui.html(
-                        f"<p class='micro-coord text-[#625E57] m-0'>"
-                        f"Evidencia previa: {html.escape(os.path.basename(existing_ev))}</p>"
-                    )
+                prompt_key = user_prompt
+                evidence_paths_live[prompt_key] = list(
+                    rec.get("evidence_urls") or evidence_urls_for_request(rec)
+                )
 
-                def make_mesa_up(prompt_key: str):
+                @ui.refreshable
+                def rfi_evidence_gallery(key: str = prompt_key) -> None:
+                    paths = evidence_paths_live.get(key) or []
+                    if not paths:
+                        ui.html(
+                            "<span class='micro-coord text-[#625E57]'>"
+                            "Sin fotos adjuntas a esta petición.</span>"
+                        )
+                        return
+                    ui.html(
+                        f"<span class='micro-coord text-[#625E57]'>"
+                        f"{len(paths)} archivo(s) de evidencia</span>"
+                    )
+                    with ui.row().classes("w-full flex-wrap gap-2 mt-1"):
+                        for path in paths:
+                            fname = os.path.basename(str(path))
+                            with ui.column().classes("gap-0 items-center"):
+                                if os.path.isfile(path):
+                                    ui.image(path).classes(
+                                        "w-12 h-12 object-cover border border-[#141413]"
+                                    )
+                                else:
+                                    ui.icon("image", size="sm", color="#625E57")
+                                ui.html(
+                                    f"<span class='micro-coord text-[#625E57] max-w-[6rem] "
+                                    f"truncate block'>{html.escape(fname)}</span>"
+                                )
+
+                rfi_evidence_gallery()
+
+                def make_mesa_up(key: str, refresh_gallery):
                     async def _up(e):
                         fname, fbytes = await _extract_upload_bytes(e)
                         if not fbytes:
                             ui.notify("No se pudo leer el archivo subido.", type="warning")
                             return
-                        mesa_files_mem[prompt_key] = (fname, fbytes)
+                        mesa_files_mem.setdefault(key, []).append((fname, fbytes))
+                        saved_path = ""
                         if on_evidence_upload is not None:
                             try:
-                                result = on_evidence_upload(prompt_key, fname, fbytes)
+                                result = on_evidence_upload(key, fname, fbytes)
                                 if hasattr(result, "__await__"):
                                     result = await result
-                                if result:
-                                    status = upload_status.get(prompt_key)
-                                    safe_ui_set_text(
-                                        status,
-                                        f"✓ Guardado: {os.path.basename(str(result))}",
-                                    )
+                                saved_path = str(result or "").strip()
                             except Exception as exc:
                                 ui.notify(f"No se pudo guardar la evidencia: {exc}", type="negative")
                                 return
-                        ui.notify("Evidencia asociada a esta petición", type="positive")
+                        if saved_path:
+                            bucket = evidence_paths_live.setdefault(key, [])
+                            if saved_path not in bucket:
+                                bucket.append(saved_path)
+                        refresh_gallery.refresh()
+                        ui.notify(
+                            f"Evidencia añadida ({len(evidence_paths_live.get(key) or [])} en total)",
+                            type="positive",
+                        )
 
                     return _up
 
                 upload_label = (
-                    "Subir foto solicitada"
+                    "Subir foto(s) solicitada(s)"
                     if request_type == "necesita_foto"
-                    else "Foto de detalle opcional"
+                    else "Foto(s) de detalle opcional"
                 )
                 upload_widget = ui.upload(
                     label=upload_label,
                     auto_upload=True,
-                    multiple=False,
+                    multiple=True,
                 ).props("accept=.jpg,.jpeg,.png,.webp flat").classes("w-full editorial-uploader")
-                upload_widget.on_upload(make_mesa_up(user_prompt))
-                upload_status[user_prompt] = ui.label("").classes("micro-coord text-[#625E57] mt-1")
+                upload_widget.on_upload(make_mesa_up(prompt_key, rfi_evidence_gallery))
 
     if not can_submit:
         if pending_actionable:

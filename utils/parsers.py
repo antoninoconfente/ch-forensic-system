@@ -572,11 +572,17 @@ def normalize_actionable_request(item) -> dict | None:
     request_type = str(raw.get("request_type") or "verificacion_visual").strip()
     if request_type not in ("necesita_foto", "necesita_medida", "verificacion_visual"):
         request_type = "verificacion_visual"
+    try:
+        from utils.rfi_resolution import evidence_urls_for_request
+
+        ev_urls = evidence_urls_for_request(raw)
+    except ImportError:
+        ev_urls = []
     return {
         "user_prompt": user_prompt,
         "request_type": request_type,
-        "evidence_url": str(raw.get("evidence_url") or "").strip(),
         "is_resolved": bool(raw.get("is_resolved")),
+        "evidence_urls": ev_urls,
     }
 
 
