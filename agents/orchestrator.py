@@ -80,7 +80,7 @@ def apply_user_resolutions_to_forensic_dict(
     evidence_paths_by_prompt: dict[str, str] | None = None,
 ) -> dict:
     """Persiste respuestas de la mesa antes del re-peritaje (respaldo si el LLM no las copia)."""
-    from utils.parsers import _is_substantive_answer
+    from utils.parsers import _answer_text_present, _is_substantive_answer
     from utils.rfi_resolution import finalize_expert_requests_after_responses
 
     forensic = dict(prior_forensic or {})
@@ -126,17 +126,8 @@ def apply_user_resolutions_to_forensic_dict(
         answer = answers_by_index.get(index, "")
         answer = answer.strip() if isinstance(answer, str) else ""
         ev_path = ev_by_prompt.get(q, "")
-        if _is_substantive_answer(answer):
+        if _answer_text_present(answer):
             row = {"pregunta_original": q, "respuesta_usuario": answer, "is_resolved": True}
-            if ev_path:
-                row["evidence_url"] = ev_path
-            indexed[q] = row
-        elif files_by_index.get(index) or ev_path:
-            row = {
-                "pregunta_original": q,
-                "respuesta_usuario": "Evidencia fotográfica adjunta en mesa de auditoría.",
-                "is_resolved": True,
-            }
             if ev_path:
                 row["evidence_url"] = ev_path
             indexed[q] = row

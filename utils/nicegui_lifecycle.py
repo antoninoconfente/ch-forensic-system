@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from nicegui import ui
+
 
 def is_ui_alive(element) -> bool:
     """True si el widget sigue montado (no destruido por refresh_ui / navigate)."""
@@ -36,5 +38,15 @@ def safe_ui_set_text(element, text: str) -> None:
         return
     try:
         element.text = text
+    except Exception:
+        pass
+
+
+def safe_ui_notify(message: str, *, type: str = "info", **kwargs) -> None:
+    """ui.notify sin crash si el árbol se destruyó tras un await/refresh."""
+    try:
+        ui.notify(message, type=type, **kwargs)
+    except RuntimeError:
+        pass
     except Exception:
         pass

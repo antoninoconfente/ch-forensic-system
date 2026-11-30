@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 from agents.schemas import forensic_expert_requests_from_dict
-from utils.parsers import _is_substantive_answer
+from utils.parsers import _answer_text_present
 
 
 def write_rfi_evidence_file(case_id: str, file_bytes: bytes, original_name: str) -> str:
@@ -69,12 +69,8 @@ def finalize_expert_requests_after_responses(
         if not ev_path and upload:
             ev_path = ""  # path filled by caller in preguntas_resueltas after file write
         has_file = bool(upload) or bool(ev_path)
-        substantive = _is_substantive_answer(answer)
 
-        if not substantive and has_file:
-            answer = answer or "Evidencia fotográfica adjunta en mesa de auditoría."
-
-        if substantive or has_file:
+        if _answer_text_present(answer):
             resolved_prompts.add(q)
             entry = indexed.get(q) or {"pregunta_original": q, "respuesta_usuario": ""}
             entry["pregunta_original"] = q
@@ -82,6 +78,11 @@ def finalize_expert_requests_after_responses(
             entry["is_resolved"] = True
             if ev_path:
                 entry["evidence_url"] = ev_path
+            elif has_file:
+                entry.setdefault(
+                    "evidence_url",
+                    str(evidence_paths_by_prompt.get(q) or "").strip(),
+                )
             indexed[q] = entry
 
     remaining: list[dict] = []

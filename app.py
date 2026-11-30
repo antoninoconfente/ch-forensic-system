@@ -115,7 +115,13 @@ from utils.rfi_workflow import (
     clear_rfi_pause_from_metadata,
 )
 from utils.user_notify import notify_ai_error, notify_ai_errors
-from utils.nicegui_lifecycle import is_ui_alive, safe_dialog_close, safe_ui_classes, safe_ui_set_text
+from utils.nicegui_lifecycle import (
+    is_ui_alive,
+    safe_dialog_close,
+    safe_ui_classes,
+    safe_ui_notify,
+    safe_ui_set_text,
+)
 from utils.markdown_format import renumber_markdown_headers
 from utils.parsers import (
     _auto_seed_gemology_from_dictamen,
@@ -124,6 +130,7 @@ from utils.parsers import (
     _extract_product_identity_from_dictamen,
     _extract_true_market_valuation,
     _humanize_audit_question,
+    _answer_text_present,
     _is_substantive_answer,
     executive_findings,
     parse_dictamen_sections,
@@ -972,7 +979,7 @@ def commit_ficha_answers(
         answer = answers_by_index.get(index, "")
         answer = answer.strip() if isinstance(answer, str) else ""
         uploaded_bytes = files_by_index.get(index)
-        if _is_substantive_answer(answer) and question not in newly_resolved:
+        if _answer_text_present(answer) and question not in newly_resolved:
             newly_resolved.append(question)
         if uploaded_bytes is not None:
             name, content = uploaded_bytes
@@ -2109,8 +2116,11 @@ def index_page():
                         )
                         if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
                             return updated
+                        safe_ui_notify(
+                            "Respuestas enviadas y tasación recalculada",
+                            type="positive",
+                        )
                         state["last_dictamen"] = updated
-                        ui.notify("Respuestas enviadas y tasación recalculada", type="positive")
                         refresh_ui()
                         return updated
 
@@ -2145,10 +2155,13 @@ def index_page():
                                 historia_files,
                             )
                             if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
-                                ui.notify(str(updated), type="negative")
+                                safe_ui_notify(str(updated), type="negative")
                                 return
+                            safe_ui_notify(
+                                "Historial actualizado y peritaje recalculado",
+                                type="positive",
+                            )
                             state["last_dictamen"] = updated
-                            ui.notify("Historial actualizado y peritaje recalculado", type="positive")
                             refresh_ui()
 
                         ui.button(

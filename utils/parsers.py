@@ -489,6 +489,11 @@ def _is_substantive_answer(value: str) -> bool:
     return str(value or "").strip().lower() not in _PLACEHOLDER_ANSWERS
 
 
+def _answer_text_present(value: str) -> bool:
+    """True si el perito escribió cualquier texto (desbloqueo RFI; foto opcional)."""
+    return bool(str(value or "").strip())
+
+
 def executive_findings(dictamen: str) -> list:
     text = re.sub(r"[*_`>#]", " ", dictamen or "")
     text = re.sub(r"\s+", " ", text).strip()
@@ -608,13 +613,8 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
         if view["user_prompt"] in resolved_prompts:
             continue
         prompt_key = view["user_prompt"]
-        if _is_substantive_answer(answers.get(prompt_key, "")):
+        if _answer_text_present(answers.get(prompt_key, "")):
             continue
-        if isinstance(item, dict):
-            req_type = str(item.get("request_type") or view.get("request_type") or "")
-            ev = str(item.get("evidence_url") or "").strip()
-            if req_type == "necesita_foto" and ev:
-                continue
         pending.append(view)
 
     if pending:
