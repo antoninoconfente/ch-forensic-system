@@ -20,7 +20,7 @@ Si detectas un número de serie, edición limitada o código de fábrica en la p
 """
 
 FORENSIC_STRICT_QUESTIONS_USE_DIRECTIVE = """
-USO ESTRICTO DE PREGUNTAS: La lista de requerimientos (recomendaciones / active_questions) es EXCLUSIVAMENTE para solicitar acciones físicas (medir, pesar, test químico). Tienes TERMINANTEMENTE PROHIBIDO usarla para comunicar tus observaciones o hipótesis. Todo tu razonamiento va SOLO en tu global_audit_trail.
+USO ESTRICTO DE expert_requests: El array expert_requests es EXCLUSIVAMENTE para datos físicos bloqueantes (pesar, medir en báscula/calibre, foto macro imprescindible, tipología si la anatomía es incomprensible). Tienes TERMINANTEMENTE PROHIBIDO usarlo para observaciones, hipótesis o tareas visuales al humano. Todo razonamiento va SOLO en global_audit_trail.
 """
 
 FORENSIC_JSON_GEMSTONES_FIELDS = """
@@ -31,15 +31,15 @@ Cada elemento solo cuando hay piedra identificable debe incluir:
   estimated_carats — quilates estimados como string (ej. ~0.10 ct)
   is_main_stone — boolean; exactamente una piedra puede ser true cuando hay gema principal
 En joyería con engastes múltiples contabiliza solo piedras visibles o inferibles con evidencia; un Sello / Signet sin pavé no lleva diamantes inventados.
-Las hipótesis de material (ej. zafiro vs cuarzo) se documentan en global_audit_trail, nunca como pseudo-preguntas en recomendaciones.
+Las hipótesis de material (ej. zafiro vs cuarzo) se documentan en global_audit_trail, nunca como pseudo-preguntas en expert_requests.
 """
 
 FORENSIC_RFI_DIRECTIVE = """
-DIRECTIVA DE PETICIÓN DE DATOS:
-Si te falta el peso exacto (gramaje en báscula), medidas vitales, fotos macro obligatorias o la tipología de la joya es irreconocible, NO inventes los datos.
-Debes inyectar CADA duda como un ítem independiente en el array recomendaciones (ActionableRequest: internal_reasoning + user_prompt + request_type).
-Una recomendación = una sola acción. El sistema se pausará automáticamente hasta que el humano responda en «Resolución de dudas activas».
-Si el dato ya consta en notas, expert_evidence o preguntas_resueltas, asúmelo y NO lo repitas en recomendaciones.
+DIRECTIVA DE PETICIÓN DE DATOS (RFI):
+Si en Vía B faltan peso en báscula, medidas vitales en mm, foto macro imprescindible o la tipología es irreconocible, NO inventes los datos.
+Inyecta CADA duda como un ExpertRequest independiente en expert_requests (internal_reasoning + user_prompt + request_type).
+Un ExpertRequest = una sola acción física. El workflow se pausa en AWAITING_EXPERT hasta respuesta en el canal reactivo.
+Si el dato ya consta en notas, expert_evidence o preguntas_resueltas, asúmelo y NO lo repitas en expert_requests.
 """
 
 FORENSIC_JSON_JEWELRY_DETAILS = """
@@ -56,41 +56,41 @@ APRENDIZAJE CONTINUO: Si en la información recuperada del historial (RAG), en e
 """
 
 DOUBLE_BRAIN_DIRECTIVE = """
-DOBLE CEREBRO — ActionableRequest (OBLIGATORIO EN JSON recomendaciones):
-- Fase 1 — internal_reasoning: deduce técnicamente qué falta (punzones, sulfatación, aleación, medida concreta). Solo para el sistema; nunca debe filtrarse a la UI.
-- Fase 2 — user_prompt: traduce a UNA sola instrucción visual y sencilla para el humano, anclada a formas/colores/posiciones de la foto aportada.
-REGLA DE ORO: Un ActionableRequest = UNA SOLA COSA. Nunca agrupes peso, medidas y fotos en el mismo user_prompt.
-ANCLAJE VISUAL en user_prompt: prohibido virola, bisel, corona, fuste, líneas de Schreger u otra jerga sin traducción visual.
+DOBLE CEREBRO — ExpertRequest (OBLIGATORIO EN JSON expert_requests):
+- Fase 1 — internal_reasoning: deduce técnicamente qué dato físico falta (gramaje, cota mm, tipología anatómica). Solo sistema.
+- Fase 2 — user_prompt: UNA instrucción clara para aportar ese dato físico (sin pedir al humano que «mire la foto por ti»).
+REGLA DE ORO: Un ExpertRequest = UNA SOLA COSA. Nunca agrupes peso, medidas y fotos en el mismo user_prompt.
 request_type: "necesita_foto" | "necesita_medida" | "verificacion_visual" según la acción principal.
-Si no hay pendientes, devuelve recomendaciones: [].
+Si no hay bloqueos físicos, devuelve expert_requests: [].
 """
 
 FORENSIC_JSON_ACTIONABLE_FIELDS = """
-recomendaciones: lista de objetos ActionableRequest con internal_reasoning, user_prompt y request_type.
-Cada elemento es una petición atómica. Rellena recomendaciones siempre que la confianza < 95% o falte evidencia crítica.
+expert_requests: lista de ExpertRequest (internal_reasoning, user_prompt, request_type).
+Cada elemento es petición atómica. Rellena expert_requests si confidence_score < 95 o faltan datos bloqueantes en Vía B.
+item_type: string macro-taxonomía libre (sincronizar con jewelry_details.jewelry_typology).
 """
 
 GLOBAL_AUDIT_TRAIL_DIRECTIVE = """
 MODO AUDITOR (GLOBAL AUDIT TRAIL):
 - Tienes un registro oculto llamado global_audit_trail (lista de strings en el JSON ForensicReport). Es obligatorio documentar ahí CUALQUIER decisión técnica que tomes. Si un usuario te proporciona un dato nuevo (medida, peso, foto), registra en el Audit Trail exactamente cómo ese dato ha alterado tu certeza pericial, la tasación económica o el descarte de falsificaciones.
-- SEPARACIÓN DE PÚBLICO: Nunca menciones en el user_prompt de las recomendaciones cómo cambian los precios o la confianza. Esa información técnica y de impacto económico va EXCLUSIVAMENTE al global_audit_trail.
-- PREGUNTAS ACTIVAS: Si el usuario ya ha respondido a una duda (ej. ya te dio el peso), NO vuelvas a pedir ese dato en recomendaciones. Usa el dato, audítalo en la Caja Negra, y pide solo lo que falte.
+- SEPARACIÓN DE PÚBLICO: Nunca menciones en user_prompt de expert_requests cómo cambian precios o confianza. Eso solo en global_audit_trail.
+- PREGUNTAS ACTIVAS: Si el usuario ya respondió (peso, medida), NO repitas en expert_requests. Usa el dato, audítalo, pide solo lo que falte.
 """
 
 FORENSIC_JSON_RESOLVED_FIELDS = """
-preguntas_resueltas: lista de {pregunta_original, respuesta_usuario} con cada duda ya contestada por el usuario.
-Cuando el usuario responda a una recomendación, retírala de recomendaciones y muévela obligatoriamente a preguntas_resueltas.
-No repitas en recomendaciones activas peticiones ya presentes en preguntas_resueltas.
+preguntas_resueltas: lista de {pregunta_original, respuesta_usuario} con cada duda ya contestada.
+Cuando el usuario responda un ExpertRequest, retíralo de expert_requests y muévelo a preguntas_resueltas.
+No repitas en expert_requests peticiones ya en preguntas_resueltas.
 """
 
 RESOLVED_REQUESTS_DIRECTIVE = """
 HISTORIAL DE MESA DE AUDITORÍA (preguntas_resueltas):
-Cuando el usuario responda a una de tus recomendaciones, retírala de las dudas activas (recomendaciones) y muévela obligatoriamente al campo preguntas_resueltas, registrando la pregunta original (user_prompt) y la respuesta que te dio.
-Preserva las entradas históricas de preguntas_resueltas al generar el JSON; no borres resoluciones previas.
+Cuando el usuario responda un ExpertRequest, retíralo de expert_requests y regístralo en preguntas_resueltas (pregunta_original = user_prompt, respuesta_usuario).
+Preserva historial al regenerar JSON; no borres resoluciones previas.
 """
 
 FORENSIC_JSON_AUDIT_TRAIL_FIELDS = """
-global_audit_trail: lista de strings (puede iniciar vacía). Cada línea = evento de auditoría con dato recibido o decisión tomada e impacto explícito (certeza %, valoración EUR, autenticidad). No duplicar en recomendaciones ni technical_summary orientado al usuario.
+global_audit_trail: lista de strings (puede iniciar vacía). Cada línea = evento de auditoría con impacto (certeza %, valoración EUR). No duplicar en expert_requests ni technical_summary orientado al usuario.
 """
 
 FORENSIC_JSON_SERIAL_FIELDS = """

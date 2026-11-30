@@ -42,6 +42,7 @@ from ui.blueprints import (
 )
 from ui.theme import editorial_button
 from agents.schemas import format_valuation_band
+from utils.nicegui_lifecycle import safe_ui_classes
 from utils.discipline import (
     forensic_dimensions_dict,
     resolve_mass_grams,
@@ -308,26 +309,141 @@ def render_expert_evidence_proactive_panel(
                 pass
             ui.notify("Recalculando…", type="info")
             status.text = "⏳ ANEXANDO PRUEBA Y RECALCULANDO EXPEDIENTE…"
-            status.classes(remove="hidden")
+            safe_ui_classes(status, remove="hidden")
             try:
                 result = on_attach_and_recalculate(text, batch)
                 if hasattr(result, "__await__"):
                     result = await result
             except Exception as exc:
-                try:
-                    status.classes(add="hidden")
-                except Exception:
-                    pass
+                safe_ui_classes(status, add="hidden")
                 ui.notify(f"Error en recálculo: {exc}", type="negative")
                 return
             if str(result or "").startswith("[ERR") or str(result or "").startswith("Error"):
-                try:
-                    status.classes(add="hidden")
-                except Exception:
-                    pass
+                safe_ui_classes(status, add="hidden")
                 ui.notify(str(result), type="negative")
 
         editorial_button("Anexar Evidencia y Recalcular", on_click=_submit).classes("w-full mt-2")
+
+
+def _roman_label(idx: int) -> str:
+    pairs = (
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"),
+        (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    )
+    n = max(0, int(idx)) + 1
+    out = ""
+    for val, sym in pairs:
+        while n >= val:
+            out += sym
+            n -= val
+    return out or "I"
+
+
+def render_reactive_expert_requests_panel(
+    *,
+    pending_actionable: list[dict],
+    question_answers: dict | None,
+    choice_options_for: Callable[[str], list[str] | None],
+    can_submit: bool,
+    on_respond_recalculate: Callable[..., object],
+) -> None:
+    """Canal reactivo RFI: itera expert_requests pendientes y un único desbloqueo maestro."""
+    answers_map = question_answers if isinstance(question_answers, dict) else {}
+    ui.html("<span class='micro-coord mt-2'>/// CANAL REACTIVO — DUDAS DEL LABORATORIO</span>")
+
+    mesa_files_mem: dict[int, tuple[str, bytes]] = {}
+    mesa_widgets: dict[int, object] = {}
+
+    if not pending_actionable:
+        ui.html(
+            "<p class='micro-coord text-[#625E57] m-0'>"
+            "No hay expert_requests pendientes en este expediente.</p>"
+        )
+    else:
+        for idx, rec in enumerate(pending_actionable):
+            user_prompt = str(rec.get("user_prompt", "") or "").strip()
+            request_type = str(
+                rec.get("request_type", "verificacion_visual") or "verificacion_visual"
+            )
+            if not user_prompt:
+                continue
+            prior_answer = str(answers_map.get(user_prompt, "") or "")
+            with ui.column().classes("question-card w-full gap-2"):
+                ui.html(
+                    f"<p class='m-0 text-[#141413] leading-relaxed'>"
+                    f"<strong>{html.escape(_roman_label(idx))}.</strong> "
+                    f"{html.escape(user_prompt)}</p>"
+                )
+                opts = choice_options_for(user_prompt)
+                placeholder = (
+                    "Peso en gramos (báscula) o medida en mm…"
+                    if request_type == "necesita_medida"
+                    else "Dato físico solicitado…"
+                )
+                if opts:
+                    mesa_widgets[idx] = ui.select(
+                        opts,
+                        value=prior_answer if prior_answer in opts else "",
+                        label="Respuesta",
+                    ).classes("w-full")
+                else:
+                    mesa_widgets[idx] = ui.input(
+                        label="Respuesta",
+                        value=prior_answer,
+                        placeholder=placeholder,
+                    ).classes("w-full")
+
+                def make_mesa_up(i):
+                    async def _up(e):
+                        fname, fbytes = await _extract_upload_bytes(e)
+                        if fbytes:
+                            mesa_files_mem[i] = (fname, fbytes)
+                            ui.notify("Evidencia asociada a esta petición", type="positive")
+                    return _up
+
+                upload_label = (
+                    "Subir foto solicitada"
+                    if request_type == "necesita_foto"
+                    else "Foto de detalle opcional"
+                )
+                ui.upload(
+                    label=upload_label,
+                    auto_upload=True,
+                    on_upload=make_mesa_up(idx),
+                ).props("accept=.jpg,.jpeg,.png,.webp flat").classes("w-full editorial-uploader")
+
+    if not can_submit:
+        if pending_actionable:
+            ui.html(
+                "<p class='micro-coord text-[#625E57] m-0 mt-2'>"
+                "Resolución de dudas reservada a analistas y administradores.</p>"
+            )
+        return
+
+    if not pending_actionable:
+        return
+
+    mesa_status = ui.label("").classes("micro-coord text-[#8c6d28] hidden")
+
+    async def _master_submit() -> None:
+        mesa_status.text = "⏳ RESPONDIENDO DUDAS Y REANUDANDO TASACIÓN…"
+        safe_ui_classes(mesa_status, remove="hidden")
+        answers_dict = {i: (getattr(w, "value", "") or "") for i, w in mesa_widgets.items()}
+        try:
+            result = on_respond_recalculate(answers_dict, mesa_files_mem)
+            if hasattr(result, "__await__"):
+                result = await result
+        except Exception as exc:
+            safe_ui_classes(mesa_status, add="hidden")
+            ui.notify(f"Error al responder RFI: {exc}", type="negative")
+            return
+        if str(result or "").startswith("[ERR") or str(result or "").startswith("Error"):
+            safe_ui_classes(mesa_status, add="hidden")
+            ui.notify(str(result), type="negative")
+
+    ui.button("Responder y Recalcular", on_click=_master_submit).props("color=primary").classes(
+        "w-full mt-4"
+    )
 
 
 def render_public_ficha_spec_table(rows: list[tuple[str, str]]) -> None:
@@ -577,7 +693,10 @@ def render_jewelry_cad_laboratory(
 
   cad_type = _open_catalog_select(
     "1. Tipología de pieza",
-    saved_cad.get("jewelry_type") or jewelry_meta.get("jewelry_typology") or "Anillo / Sortija",
+    saved_cad.get("jewelry_type")
+    or forensic.get("item_type")
+    or jewelry_meta.get("jewelry_typology")
+    or "Anillo / Sortija",
     list(JEWELRY_TYPES),
   )
 

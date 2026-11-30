@@ -282,10 +282,10 @@ def _forensic_protocol_block(report: ForensicReport, rubric_version: int | None 
     serial_ctx = _forensic_serial_context(report)
     if serial_ctx:
         base = base.rstrip() + "\n" + serial_ctx
-    if report.recomendaciones:
+    if report.expert_requests:
         user_lines = "\n".join(
             f"  {i}. [{r.request_type}] {r.user_prompt}"
-            for i, r in enumerate(report.recomendaciones, 1)
+            for i, r in enumerate(report.expert_requests, 1)
         )
         base = (
             base.rstrip()
@@ -326,10 +326,13 @@ def _merge_cad_seed(report: ForensicReport) -> dict:
             "extra_observations",
             f"Materiales: {', '.join(report.primary_materials)}",
         )
+    item_type = str(report.item_type or "").strip()
+    if item_type:
+        cad.setdefault("jewelry_type", item_type)
     jewelry = report.jewelry_details
     if jewelry is not None:
         if jewelry.jewelry_typology:
-            cad["jewelry_type"] = jewelry.jewelry_typology
+            cad.setdefault("jewelry_type", jewelry.jewelry_typology)
         if jewelry.ring_style:
             cad["shank_profile"] = jewelry.ring_style
         if jewelry.setting_type:
@@ -414,10 +417,10 @@ def _append_forensic_dictamen(dictamen_text: str, report: ForensicReport) -> str
         block += "\n**Anomalías detectadas:**\n"
         block += "\n".join(f"{i}. {a}" for i, a in enumerate(report.anomalies_detected, 1))
         block += "\n"
-    if report.recomendaciones:
+    if report.expert_requests:
         block += "\n**Peticiones al perito:**\n"
         block += "\n".join(
-            f"{i}. {r.user_prompt}" for i, r in enumerate(report.recomendaciones, 1)
+            f"{i}. {r.user_prompt}" for i, r in enumerate(report.expert_requests, 1)
         )
         block += "\n"
     block += _forensic_serial_dictamen_appendix(report)
@@ -590,7 +593,7 @@ class ExpertCouncilOrchestrator:
             pending_rfi_requests = pending_actionable_requests(probe_meta, "")
         if parsed_forensic is not None and pending_rfi_requests:
             _council_log(
-                f"[RFI] Pausa — {len(pending_rfi_requests)} recomendación(es) sin resolver; tasador omitido"
+                f"[RFI] Pausa — {len(pending_rfi_requests)} expert_request(s) sin resolver; tasador omitido"
             )
             forensic_dump = _forensic_report_dict(parsed_forensic)
             dictamen_text = build_rfi_pause_dictamen(

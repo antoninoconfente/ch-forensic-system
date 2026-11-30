@@ -251,6 +251,20 @@ class ActionableRequest(BaseModel):
         return text
 
 
+# Contrato canónico RFI: cada duda al perito es un ExpertRequest (misma forma que ActionableRequest).
+ExpertRequest = ActionableRequest
+
+
+def forensic_expert_requests_from_dict(forensic: dict | None) -> list:
+    """Lee peticiones pendientes del informe (canónico expert_requests, legacy recomendaciones)."""
+    if not isinstance(forensic, dict):
+        return []
+    raw = forensic.get("expert_requests")
+    if raw is None:
+        raw = forensic.get("recomendaciones") or forensic.get("active_questions")
+    return list(raw) if isinstance(raw, list) else []
+
+
 class JewelryForensicDetails(BaseModel):
     """Taxonomía híbrida de joyería: catálogo orientativo + texto libre."""
 
@@ -362,9 +376,16 @@ class ForensicReport(BaseModel):
     new_protocol_insights: list[str] = Field(default_factory=list)
     confidence_score: int = Field(default=0, ge=0, le=100)
     technical_summary: str = ""
-    recomendaciones: list[ActionableRequest] = Field(
+    item_type: str = Field(
+        default="",
+        description=(
+            "Macro-taxonomía en texto libre por anatomía funcional (Broche, Gemelos, Tiara, "
+            "Pendientes, Anillo…). Replica coherencia con jewelry_details.jewelry_typology."
+        ),
+    )
+    expert_requests: list[ExpertRequest] = Field(
         default_factory=list,
-        description="Peticiones de información adicional (doble cerebro).",
+        description="Lista exclusiva de peticiones RFI al perito (peso, medidas, tipología, foto macro).",
     )
     global_audit_trail: list[str] = Field(
         default_factory=list,
@@ -428,13 +449,27 @@ class ForensicReport(BaseModel):
                 data["serial_decoding"] = {k: str(attrs[k]).strip() for k in SERIAL_DECODING_FIELD_KEYS}
         data["key_attributes"] = attrs
 
-        raw_recs = data.get("recomendaciones")
-        if raw_recs is None:
-            data["recomendaciones"] = []
-        elif isinstance(raw_recs, list):
-            data["recomendaciones"] = [item for item in raw_recs if isinstance(item, dict)]
+        raw_reqs = data.get("expert_requests")
+        if raw_reqs is None:
+            raw_reqs = data.get("recomendaciones") or data.get("active_questions")
+        if raw_reqs is None:
+            data["expert_requests"] = []
+        elif isinstance(raw_reqs, list):
+            data["expert_requests"] = [item for item in raw_reqs if isinstance(item, dict)]
         else:
-            data["recomendaciones"] = []
+            data["expert_requests"] = []
+        data.pop("recomendaciones", None)
+        data.pop("active_questions", None)
+        data.pop("expert_question", None)
+        data.pop("requires_expert_input", None)
+        data.pop("requires_human", None)
+        data.pop("pending_rfi", None)
+        item_type = str(data.get("item_type") or "").strip()
+        jd = data.get("jewelry_details")
+        if not item_type and isinstance(jd, dict):
+            item_type = str(jd.get("jewelry_typology") or "").strip()
+        if item_type:
+            data["item_type"] = item_type
 
         if data.get("global_audit_trail") is None:
             data["global_audit_trail"] = []

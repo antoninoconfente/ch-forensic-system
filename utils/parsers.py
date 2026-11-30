@@ -573,7 +573,7 @@ def normalize_actionable_request(item) -> dict | None:
 def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[dict]:
     """
     Peticiones pendientes del informe forense estructurado (solo user_prompt en UI).
-    Si no hay recomendaciones JSON, usa extracto legado del dictamen sin internal_reasoning.
+    Si no hay expert_requests JSON, usa extracto legado del dictamen sin internal_reasoning.
     """
     meta = metadata or {}
     forensic = meta.get("forensic_report") or {}
@@ -585,7 +585,9 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
     }
     pending: list[dict] = []
 
-    for item in forensic.get("recomendaciones") or []:
+    from agents.schemas import forensic_expert_requests_from_dict
+
+    for item in forensic_expert_requests_from_dict(forensic):
         view = normalize_actionable_request(item)
         if not view:
             try:

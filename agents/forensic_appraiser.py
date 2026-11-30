@@ -16,6 +16,12 @@ from PIL import Image
 from pydantic import ValidationError
 
 from agents.council_prompts import STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE
+from agents.forensic_epistemology import (
+    FORENSIC_CATALOG_INFERENCE_DIRECTIVE,
+    FORENSIC_JSON_EXPERT_REQUESTS,
+    FORENSIC_OPEN_ITEM_TYPE_DIRECTIVE,
+    FORENSIC_PHYSICAL_RFI_ONLY_DIRECTIVE,
+)
 from agents.forensic_prompts import (
     DOUBLE_BRAIN_DIRECTIVE,
     FORENSIC_JSON_ACTIONABLE_FIELDS,
@@ -409,11 +415,15 @@ class UniversalForensicAgent:
             f"{FORENSIC_STRICT_QUESTIONS_USE_DIRECTIVE}\n\n"
             f"{FORENSIC_JSON_GEMSTONES_FIELDS}\n\n"
             f"{FORENSIC_JSON_JEWELRY_DETAILS}\n\n"
+            f"{FORENSIC_CATALOG_INFERENCE_DIRECTIVE}\n\n"
+            f"{FORENSIC_PHYSICAL_RFI_ONLY_DIRECTIVE}\n\n"
+            f"{FORENSIC_OPEN_ITEM_TYPE_DIRECTIVE}\n\n"
             f"{FORENSIC_RFI_DIRECTIVE}\n\n"
+            f"{FORENSIC_JSON_EXPERT_REQUESTS}\n\n"
             f"{FORENSIC_CONTINUOUS_LEARNING_DIRECTIVE}\n\n"
             f"{VISUAL_ANCHORING_DIRECTIVE}\n"
             "Usa anomalies_detected y new_protocol_insights solo para hallazgos técnicos; "
-            "las peticiones al usuario van en recomendaciones (ActionableRequest), nunca mezclando varias peticiones en un solo user_prompt. "
+            "las peticiones al perito van SOLO en expert_requests (ExpertRequest), una petición = un user_prompt. "
             "El impacto económico y de confianza solo en global_audit_trail.\n\n"
             f"{STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE}"
         )
@@ -451,7 +461,7 @@ class UniversalForensicAgent:
                         f"\n\n=== CORRECCIÓN OBLIGATORIA (validación esquema) ===\n{exc}\n"
                         "Si has_factory_serial=true, serial_decoding debe incluir los cuatro campos "
                         "y serial_authenticity_impact debe contener valida, contradice o indeterminado. "
-                        "recomendaciones debe ser lista de ActionableRequest válidos (un user_prompt = una petición)."
+                        "expert_requests debe ser lista de ExpertRequest válidos (un user_prompt = una petición)."
                     )
                     raw = self._generate_json(system, prompt + repair_suffix, image_paths)
                     if not raw:

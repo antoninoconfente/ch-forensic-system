@@ -1,4 +1,4 @@
-"""Motor de pausa dinámica (RFI) — basado en recomendaciones forenses sin resolver."""
+"""Motor de pausa dinámica (RFI) — basado en expert_requests forenses sin resolver."""
 
 from __future__ import annotations
 
