@@ -21,12 +21,11 @@ from agents.schemas import (
 )
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
 from utils.expedient_workflow import apply_expedient_state_transition
+from utils.parsers import pending_actionable_requests
 from utils.rfi_workflow import (
     WORKFLOW_AWAITING_EXPERT,
     apply_rfi_pause_to_metadata,
     build_rfi_pause_dictamen,
-    forensic_requests_rfi_pause,
-    resolve_expert_rfi_question,
 )
 from utils.expert_evidence import (
     build_expert_resolution_prompt_block,
@@ -582,12 +581,20 @@ class ExpertCouncilOrchestrator:
                 _record_ai_failure(ai_connection_errors, "Validación forense (Pydantic)", exc)
                 parsed_forensic = None
 
-        if parsed_forensic is not None and forensic_requests_rfi_pause(parsed_forensic):
-            rfi_question = resolve_expert_rfi_question(parsed_forensic)
-            _council_log(f"[RFI] Pausa dinámica activada — no se ejecuta tasación · {rfi_question[:160]}")
+        pending_rfi_requests: list[dict] = []
+        if parsed_forensic is not None:
+            probe_meta = {
+                "forensic_report": _forensic_report_dict(parsed_forensic),
+                "question_answers": prior_extras.get("question_answers") or {},
+            }
+            pending_rfi_requests = pending_actionable_requests(probe_meta, "")
+        if parsed_forensic is not None and pending_rfi_requests:
+            _council_log(
+                f"[RFI] Pausa — {len(pending_rfi_requests)} recomendación(es) sin resolver; tasador omitido"
+            )
             forensic_dump = _forensic_report_dict(parsed_forensic)
             dictamen_text = build_rfi_pause_dictamen(
-                rfi_question,
+                pending_rfi_requests,
                 technical_summary=parsed_forensic.technical_summary or "",
             )
             dictamen_text = _append_forensic_dictamen(dictamen_text, parsed_forensic)
@@ -599,7 +606,6 @@ class ExpertCouncilOrchestrator:
                 "object_description_hint": parsed_forensic.category_name,
                 "successful_queries": successful_queries,
                 "expert_evidence": expert_entries,
-                "pending_rfi": rfi_question,
                 "workflow_state": WORKFLOW_AWAITING_EXPERT,
                 "suggested_status": "awaiting_expert",
             }
@@ -611,11 +617,9 @@ class ExpertCouncilOrchestrator:
                     "question_answers": prior_extras.get("question_answers") or {},
                     "resolved_questions": prior_extras.get("resolved_questions") or [],
                 },
-                question=rfi_question,
                 forensic_report=forensic_dump,
             )
             draft_extras["workflow_state"] = pipeline_meta.get("workflow_state")
-            draft_extras["pending_rfi"] = pipeline_meta.get("pending_rfi")
             return {
                 "dictamen_text": dictamen_text,
                 "forensic_report": forensic_dump,

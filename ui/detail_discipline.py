@@ -222,7 +222,6 @@ def render_expert_evidence_proactive_panel(
     expert_evidence: list,
     can_submit: bool,
     on_attach_and_recalculate,
-    pending_rfi: str | None = None,
 ) -> None:
     """
     Bucle Human-in-the-Loop: solo Mesa de Auditoría.
@@ -231,14 +230,6 @@ def render_expert_evidence_proactive_panel(
     ui.html(
         "<span class='micro-coord mt-4 block'>/// APORTE PERICIAL PROACTIVO</span>"
     )
-    rfi_text = str(pending_rfi or "").strip()
-    if rfi_text:
-        ui.html(
-            "<div class='w-full p-4 border border-[#8c6d28] bg-[#FFF8E8] mt-2'>"
-            "<p class='m-0 text-[#141413] font-medium'>🤖 PREGUNTA DEL LABORATORIO</p>"
-            f"<p class='m-0 mt-1 text-[#625E57] leading-relaxed'>{html.escape(rfi_text)}</p>"
-            "</div>"
-        )
     with ui.card().classes("w-full human-evidence-box p-4 gap-3 border border-[#141413]"):
         ui.html(
             "<p class='m-0 text-[13px] text-[#141413] font-medium'>"

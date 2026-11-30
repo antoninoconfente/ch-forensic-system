@@ -389,35 +389,6 @@ class ForensicReport(BaseModel):
             "Si no hay gemas secundarias ni pavé contable, deja la lista vacía []. No inventes piedras por defecto."
         ),
     )
-    requires_expert_input: bool = Field(
-        default=False,
-        description=(
-            "True si faltan datos físicos imposibles de deducir (peso exacto, diámetro oculto) "
-            "o si la tipología/anatomía es irreconocible sin el perito."
-        ),
-    )
-    expert_question: str = Field(
-        default="",
-        description=(
-            "Pregunta directa al perito cuando requires_expert_input=true. "
-            "Ej.: «¿Cuál es el peso exacto en gramos?» o «¿Qué tipo de joya es esta?»"
-        ),
-    )
-
-    @field_validator("expert_question", mode="before")
-    @classmethod
-    def strip_expert_question(cls, value):
-        return str(value or "").strip()
-
-    @field_validator("requires_expert_input", mode="before")
-    @classmethod
-    def coerce_requires_expert_input(cls, value):
-        if isinstance(value, bool):
-            return value
-        if value is None:
-            return False
-        return str(value).strip().lower() in ("1", "true", "yes", "sí", "si")
-
     @field_validator("global_audit_trail", mode="before")
     @classmethod
     def coerce_global_audit_trail(cls, value):

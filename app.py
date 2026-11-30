@@ -107,7 +107,12 @@ from utils.discipline import (
     spec_value_is_present,
 )
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
-from utils.rfi_workflow import case_awaiting_expert, resolve_expert_rfi_question
+from utils.rfi_workflow import (
+    WORKFLOW_PROCESSING,
+    apply_rfi_pause_to_metadata,
+    case_awaiting_expert,
+    clear_rfi_pause_from_metadata,
+)
 from utils.user_notify import notify_ai_error, notify_ai_errors
 from utils.markdown_format import renumber_markdown_headers
 from utils.parsers import (
@@ -510,10 +515,9 @@ def _build_autosave_payload(
     suggested = (investigation.get("draft_extras") or {}).get("suggested_status") or investigation.get(
         "suggested_status"
     )
-    if investigation.get("rfi_paused") or draft_extras.get("pending_rfi"):
+    if investigation.get("rfi_paused"):
         payload["status"] = "awaiting_expert"
         payload["workflow_state"] = draft_extras.get("workflow_state") or "AWAITING_EXPERT"
-        payload["pending_rfi"] = str(draft_extras.get("pending_rfi") or "").strip()
     elif str(suggested or "").lower() == "dictaminado" or str(payload.get("status") or "").lower() == "dictaminado":
         payload["status"] = "dictaminado"
         payload["workflow_state"] = payload.get("workflow_state") or "DICTAMINADO"
@@ -521,6 +525,7 @@ def _build_autosave_payload(
         payload["status"] = "draft"
     if draft_extras.get("workflow_state") and not investigation.get("rfi_paused"):
         payload["workflow_state"] = draft_extras.get("workflow_state")
+    payload.pop("pending_rfi", None)
     return payload
 
 
@@ -805,8 +810,6 @@ def append_expert_evidence_and_recalculate(
         }
     )
     stored["expert_evidence"] = entries
-    from utils.rfi_workflow import WORKFLOW_PROCESSING, apply_rfi_pause_to_metadata, clear_rfi_pause_from_metadata
-
     stored = clear_rfi_pause_from_metadata(stored)
     stored["workflow_state"] = WORKFLOW_PROCESSING
 
@@ -861,16 +864,12 @@ def append_expert_evidence_and_recalculate(
     if investigation.get("global_audit_trail"):
         stored["global_audit_trail"] = investigation["global_audit_trail"]
     stored["expert_evidence"] = entries
-    if investigation.get("rfi_paused") or extras.get("pending_rfi"):
-        stored = apply_rfi_pause_to_metadata(
-            stored,
-            question=str(extras.get("pending_rfi") or ""),
-            forensic_report=stored.get("forensic_report"),
-        )
-    else:
-        stored.pop("pending_rfi", None)
-        if str(stored.get("status") or "").lower() == "awaiting_expert":
-            stored["status"] = "draft"
+    stored.pop("pending_rfi", None)
+    if investigation.get("rfi_paused"):
+        stored = apply_rfi_pause_to_metadata(stored, forensic_report=stored.get("forensic_report"))
+    elif str(stored.get("status") or "").lower() == "awaiting_expert":
+        stored["status"] = "draft"
+        stored["workflow_state"] = WORKFLOW_PROCESSING
     propagate_audit_trail_to_root(stored)
     sync_master_global_audit_trail(stored)
     if extras.get("cad_blueprint"):
@@ -906,7 +905,8 @@ def commit_ficha_answers(
     resolved_edits: dict | None = None,
     resolved_files: dict | None = None,
 ):
-    stored = dict(get_case_view_model(case_id) or metadata or {})
+    stored = clear_rfi_pause_from_metadata(dict(get_case_view_model(case_id) or metadata or {}))
+    stored["workflow_state"] = WORKFLOW_PROCESSING
     evidence_folder = os.path.join("data", "temp", "cloud", case_id or "case", "answers")
     os.makedirs(evidence_folder, exist_ok=True)
     new_locals = []
@@ -1015,6 +1015,12 @@ def commit_ficha_answers(
     from utils.expedient_workflow import apply_expedient_state_transition
 
     stored = apply_expedient_state_transition(stored, updated)
+    stored.pop("pending_rfi", None)
+    if investigation.get("rfi_paused"):
+        stored = apply_rfi_pause_to_metadata(stored, forensic_report=stored.get("forensic_report"))
+    elif str(stored.get("status") or "").lower() == "awaiting_expert":
+        stored["status"] = "draft"
+        stored["workflow_state"] = WORKFLOW_PROCESSING
     if str(extras.get("suggested_status") or investigation.get("suggested_status") or "").lower() == "dictaminado":
         stored["status"] = "dictaminado"
     _preserve_draft_status_on_update(stored, case_id)
@@ -1510,7 +1516,7 @@ def index_page():
                                 notify_ai_errors(investigation.get("ai_connection_errors"))
                                 if investigation.get("rfi_paused"):
                                     ui.notify(
-                                        "⏸ Tasación pausada: responda el RFI en Mesa de Auditoría (pestaña II).",
+                                        "⏸ Tasación pausada: responda en Mesa de Auditoría → Resolución de dudas activas.",
                                         type="warning",
                                         timeout=12000,
                                     )
@@ -1761,9 +1767,6 @@ def index_page():
         render_top_bar(f"REF // {case_id}")
 
         awaiting_rfi = case_awaiting_expert(case_metadata)
-        pending_rfi = str(case_metadata.get("pending_rfi") or "").strip()
-        if not pending_rfi and awaiting_rfi:
-            pending_rfi = resolve_expert_rfi_question(case_metadata.get("forensic_report"))
 
         archive_label, archive_variant = _case_archive_state(case_id, case_metadata)
         needs_archive = _case_needs_archive(case_id, case_metadata)
@@ -1969,8 +1972,8 @@ def index_page():
                             "<p class='m-0 text-[#141413] font-medium'>"
                             "⏸️ Tasación pausada: el Laboratorio requiere datos físicos.</p>"
                             "<p class='m-0 mt-2 text-[#625E57] text-sm'>"
-                            "Responda en la <strong>Mesa de Auditoría</strong> (pestaña II) "
-                            "mediante «Aportar Prueba Pericial».</p></div>"
+                            "Responda en <strong>Mesa de Auditoría → Resolución de dudas activas</strong> "
+                            "(pestaña II) y pulse «Actualizar Expediente y Recalcular».</p></div>"
                         )
                     ui.html("<span class='micro-coord'>LECTURA PERICIAL — SIN EDICIÓN</span>")
                     ui.markdown(categorized.get("sintesis") or dictamen_text).classes(
@@ -2007,7 +2010,6 @@ def index_page():
                         expert_evidence=case_metadata.get("expert_evidence") or [],
                         can_submit=can_save_expedient(),
                         on_attach_and_recalculate=_expert_evidence_recalc,
-                        pending_rfi=pending_rfi,
                     )
 
                     historia_widgets: dict[str, object] = {}
@@ -2019,7 +2021,14 @@ def index_page():
                         files_out=historia_files,
                     )
 
-                    ui.html("<span class='micro-coord mt-2'>/// RESOLUCIÓN DE DUDAS ACTIVAS</span>")
+                    ui.html("<span class='micro-coord mt-2'>/// RESOLUCIÓN DE DUDAS ACTIVAS (CANAL REACTIVO)</span>")
+                    if awaiting_rfi and pending_actionable:
+                        ui.html(
+                            "<div class='w-full p-3 border border-[#8c6d28] bg-[#FFF8E8] mb-2'>"
+                            "<p class='m-0 text-[#141413] text-sm'>"
+                            f"⏸️ <strong>{len(pending_actionable)} petición(es)</strong> del laboratorio esperan "
+                            "respuesta y evidencia. Complete los campos inferiores.</p></div>"
+                        )
                     mesa_files_mem: dict[int, tuple[str, bytes]] = {}
                     mesa_widgets: dict = {}
                     if not pending_actionable:
@@ -2055,11 +2064,11 @@ def index_page():
                                         label="Respuesta",
                                     ).classes("w-full")
                                 else:
-                                    mesa_widgets[idx] = ui.input(
+                                    mesa_widgets[idx] = ui.textarea(
                                         label="Respuesta",
                                         value=prior_answer or "",
                                         placeholder=placeholder,
-                                    ).classes("w-full")
+                                    ).props("autogrow").classes("w-full")
 
                                 def make_mesa_up(i):
                                     async def _up(e):
@@ -2080,7 +2089,7 @@ def index_page():
                                     on_upload=make_mesa_up(idx),
                                 ).props("accept=.jpg,.jpeg,.png,.webp flat").classes("w-full editorial-uploader")
 
-                    if can_save_expedient() and (mesa_widgets or historia_widgets):
+                    if can_save_expedient() and (pending_actionable or historia_widgets):
                         mesa_status = ui.label("").classes("micro-coord text-[#8c6d28] hidden")
 
                         async def submit_mesa_master() -> None:

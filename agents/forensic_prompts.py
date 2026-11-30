@@ -35,16 +35,11 @@ Las hipótesis de material (ej. zafiro vs cuarzo) se documentan en global_audit_
 """
 
 FORENSIC_RFI_DIRECTIVE = """
-DIRECTIVA DE PAUSA Y PREGUNTA (RFI):
-Tienes prohibido inventar el gramaje exacto de un metal precioso, las medidas de una perla o la tipología de un objeto inidentificable.
-Si detectas oro/plata/platino y no te han dado el peso, o si la anatomía del objeto es abstracta o ambigua, activa requires_expert_input = true y formula tu duda clara en expert_question.
-Si el usuario ya aportó esa evidencia (notas, expert_evidence, preguntas_resueltas), asúmela y NO pauses (requires_expert_input = false).
-No uses requires_expert_input para dudas que puedas resolver con una sola foto adicional: esas van en recomendaciones (ActionableRequest).
-"""
-
-FORENSIC_JSON_RFI_FIELDS = """
-requires_expert_input: boolean — true solo para bloqueos duros (peso en gramos ausente con metal noble visible, tipología imposible de inferir, medida interna oculta).
-expert_question: string — una sola pregunta directa al perito humano (visible en Mesa de Auditoría). Vacío si requires_expert_input es false.
+DIRECTIVA DE PETICIÓN DE DATOS:
+Si te falta el peso exacto (gramaje en báscula), medidas vitales, fotos macro obligatorias o la tipología de la joya es irreconocible, NO inventes los datos.
+Debes inyectar CADA duda como un ítem independiente en el array recomendaciones (ActionableRequest: internal_reasoning + user_prompt + request_type).
+Una recomendación = una sola acción. El sistema se pausará automáticamente hasta que el humano responda en «Resolución de dudas activas».
+Si el dato ya consta en notas, expert_evidence o preguntas_resueltas, asúmelo y NO lo repitas en recomendaciones.
 """
 
 FORENSIC_JSON_JEWELRY_DETAILS = """
