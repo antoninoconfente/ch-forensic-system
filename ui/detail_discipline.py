@@ -42,7 +42,7 @@ from ui.blueprints import (
 )
 from ui.theme import editorial_button
 from agents.schemas import format_valuation_band
-from utils.nicegui_lifecycle import safe_ui_classes
+from utils.nicegui_lifecycle import safe_ui_classes, safe_ui_set_text
 from utils.discipline import (
     forensic_dimensions_dict,
     resolve_mass_grams,
@@ -346,13 +346,15 @@ def render_reactive_expert_requests_panel(
     choice_options_for: Callable[[str], list[str] | None],
     can_submit: bool,
     on_respond_recalculate: Callable[..., object],
+    on_evidence_upload: Callable[[str, str, bytes], object] | None = None,
 ) -> None:
     """Canal reactivo RFI: itera expert_requests pendientes y un único desbloqueo maestro."""
     answers_map = question_answers if isinstance(question_answers, dict) else {}
     ui.html("<span class='micro-coord mt-2'>/// CANAL REACTIVO — DUDAS DEL LABORATORIO</span>")
 
-    mesa_files_mem: dict[int, tuple[str, bytes]] = {}
-    mesa_widgets: dict[int, object] = {}
+    mesa_files_mem: dict[str, tuple[str, bytes]] = {}
+    mesa_widgets: dict[str, object] = {}
+    upload_status: dict[str, ui.label] = {}
 
     if not pending_actionable:
         ui.html(
@@ -381,24 +383,48 @@ def render_reactive_expert_requests_panel(
                     else "Dato físico solicitado…"
                 )
                 if opts:
-                    mesa_widgets[idx] = ui.select(
+                    mesa_widgets[user_prompt] = ui.select(
                         opts,
                         value=prior_answer if prior_answer in opts else "",
                         label="Respuesta",
                     ).classes("w-full")
                 else:
-                    mesa_widgets[idx] = ui.input(
+                    mesa_widgets[user_prompt] = ui.input(
                         label="Respuesta",
                         value=prior_answer,
                         placeholder=placeholder,
                     ).classes("w-full")
 
-                def make_mesa_up(i):
+                existing_ev = str(rec.get("evidence_url") or "").strip()
+                if existing_ev:
+                    ui.html(
+                        f"<p class='micro-coord text-[#625E57] m-0'>"
+                        f"Evidencia previa: {html.escape(os.path.basename(existing_ev))}</p>"
+                    )
+
+                def make_mesa_up(prompt_key: str):
                     async def _up(e):
                         fname, fbytes = await _extract_upload_bytes(e)
-                        if fbytes:
-                            mesa_files_mem[i] = (fname, fbytes)
-                            ui.notify("Evidencia asociada a esta petición", type="positive")
+                        if not fbytes:
+                            ui.notify("No se pudo leer el archivo subido.", type="warning")
+                            return
+                        mesa_files_mem[prompt_key] = (fname, fbytes)
+                        if on_evidence_upload is not None:
+                            try:
+                                result = on_evidence_upload(prompt_key, fname, fbytes)
+                                if hasattr(result, "__await__"):
+                                    result = await result
+                                if result:
+                                    status = upload_status.get(prompt_key)
+                                    safe_ui_set_text(
+                                        status,
+                                        f"✓ Guardado: {os.path.basename(str(result))}",
+                                    )
+                            except Exception as exc:
+                                ui.notify(f"No se pudo guardar la evidencia: {exc}", type="negative")
+                                return
+                        ui.notify("Evidencia asociada a esta petición", type="positive")
+
                     return _up
 
                 upload_label = (
@@ -406,11 +432,13 @@ def render_reactive_expert_requests_panel(
                     if request_type == "necesita_foto"
                     else "Foto de detalle opcional"
                 )
-                ui.upload(
+                upload_widget = ui.upload(
                     label=upload_label,
                     auto_upload=True,
-                    on_upload=make_mesa_up(idx),
+                    multiple=False,
                 ).props("accept=.jpg,.jpeg,.png,.webp flat").classes("w-full editorial-uploader")
+                upload_widget.on_upload(make_mesa_up(user_prompt))
+                upload_status[user_prompt] = ui.label("").classes("micro-coord text-[#625E57] mt-1")
 
     if not can_submit:
         if pending_actionable:
@@ -426,11 +454,13 @@ def render_reactive_expert_requests_panel(
     mesa_status = ui.label("").classes("micro-coord text-[#8c6d28] hidden")
 
     async def _master_submit() -> None:
-        mesa_status.text = "⏳ RESPONDIENDO DUDAS Y REANUDANDO TASACIÓN…"
+        mesa_status.text = "⏳ ACTUALIZANDO EXPEDIENTE Y RECALCULANDO…"
         safe_ui_classes(mesa_status, remove="hidden")
-        answers_dict = {i: (getattr(w, "value", "") or "") for i, w in mesa_widgets.items()}
+        answers_by_prompt = {
+            prompt: (getattr(w, "value", "") or "") for prompt, w in mesa_widgets.items()
+        }
         try:
-            result = on_respond_recalculate(answers_dict, mesa_files_mem)
+            result = on_respond_recalculate(answers_by_prompt, mesa_files_mem)
             if hasattr(result, "__await__"):
                 result = await result
         except Exception as exc:
@@ -440,10 +470,13 @@ def render_reactive_expert_requests_panel(
         if str(result or "").startswith("[ERR") or str(result or "").startswith("Error"):
             safe_ui_classes(mesa_status, add="hidden")
             ui.notify(str(result), type="negative")
+            return
+        safe_ui_classes(mesa_status, add="hidden")
 
-    ui.button("Responder y Recalcular", on_click=_master_submit).props("color=primary").classes(
-        "w-full mt-4"
-    )
+    ui.button(
+        "Actualizar Expediente y Recalcular",
+        on_click=_master_submit,
+    ).props("color=primary").classes("w-full mt-4")
 
 
 def render_public_ficha_spec_table(rows: list[tuple[str, str]]) -> None:
@@ -536,11 +569,12 @@ def render_resolved_requests_history(
 
                     return _up
 
-                ui.upload(
+                hist_upload = ui.upload(
                     label="Cambiar / adjuntar foto de evidencia",
                     auto_upload=True,
-                    on_upload=make_hist_up(pregunta),
+                    multiple=False,
                 ).props("accept=.jpg,.jpeg,.png,.webp flat").classes("w-full editorial-uploader")
+                hist_upload.on_upload(make_hist_up(pregunta))
 
     return True
 

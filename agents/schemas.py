@@ -241,6 +241,14 @@ class ActionableRequest(BaseModel):
     request_type: ActionableRequestType = Field(
         description="Tipo de acción solicitada al usuario.",
     )
+    is_resolved: bool = Field(
+        default=False,
+        description="True cuando el perito respondió (texto y/o evidencia) en Mesa de Auditoría.",
+    )
+    evidence_url: str = Field(
+        default="",
+        description="Ruta o URL de evidencia fotográfica asociada a esta petición RFI.",
+    )
 
     @field_validator("internal_reasoning", "user_prompt")
     @classmethod

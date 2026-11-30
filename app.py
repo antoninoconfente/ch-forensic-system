@@ -897,6 +897,37 @@ def append_expert_evidence_and_recalculate(
     return updated
 
 
+def persist_rfi_upload_to_case(
+    case_id: str,
+    user_prompt: str,
+    file_name: str,
+    file_bytes: bytes,
+) -> str:
+    """Guarda evidencia RFI en disco, actualiza expert_requests[].evidence_url y persiste el caso."""
+    from utils.rfi_resolution import patch_expert_request_evidence, write_rfi_evidence_file
+
+    if not file_bytes:
+        return ""
+    dest = write_rfi_evidence_file(case_id, file_bytes, file_name)
+    stored = dict(get_case_view_model(case_id) or {})
+    if not stored:
+        return dest
+    stored["forensic_report"] = patch_expert_request_evidence(
+        stored.get("forensic_report"),
+        user_prompt,
+        dest,
+    )
+    urls = list(stored.get("evidence_urls") or [])
+    if dest not in urls:
+        urls.append(dest)
+    stored["evidence_urls"] = urls
+    if case_id in _DRAFT_CASES:
+        _DRAFT_CASES[case_id] = stored
+    elif get_case(case_id):
+        _finalize_cloud_case(case_id, stored, stored.get("dictamen_text") or "", urls)
+    return dest
+
+
 def commit_ficha_answers(
     case_id: str,
     case_folder: str,
@@ -909,9 +940,19 @@ def commit_ficha_answers(
 ):
     stored = clear_rfi_pause_from_metadata(dict(get_case_view_model(case_id) or metadata or {}))
     stored["workflow_state"] = WORKFLOW_PROCESSING
+    from agents.schemas import forensic_expert_requests_from_dict
+
     evidence_folder = os.path.join("data", "temp", "cloud", case_id or "case", "answers")
     os.makedirs(evidence_folder, exist_ok=True)
     new_locals = []
+    evidence_paths_by_prompt: dict[str, str] = {}
+    for item in forensic_expert_requests_from_dict(stored.get("forensic_report") or {}):
+        if not isinstance(item, dict):
+            continue
+        prompt = str(item.get("user_prompt") or "").strip()
+        ev = str(item.get("evidence_url") or "").strip()
+        if prompt and ev:
+            evidence_paths_by_prompt.setdefault(prompt, ev)
     newly_resolved = list(stored.get("resolved_questions") or [])
     resolved_edits = resolved_edits or {}
     resolved_files = resolved_files or {}
@@ -940,6 +981,9 @@ def commit_ficha_answers(
             with open(destination, "wb") as handle:
                 handle.write(content)
             new_locals.append(destination)
+            q_key = str(question or "").strip()
+            if q_key:
+                evidence_paths_by_prompt[q_key] = destination
 
     updated_state = apply_interrogation_update(stored, pending_questions, answers_by_index)
     if resolved_edits:
@@ -967,6 +1011,7 @@ def commit_ficha_answers(
         files_by_index,
         resolved_edits=resolved_edits,
         resolved_files=resolved_files,
+        evidence_paths_by_prompt=evidence_paths_by_prompt,
     )
     stored["forensic_report"] = prior_forensic
     investigation = expert_council.run_investigation(
@@ -2029,7 +2074,25 @@ def index_page():
                         files_out=historia_files,
                     )
 
-                    async def _respond_rfi_and_recalculate(answers_dict, mesa_files_mem):
+                    async def _on_rfi_evidence_upload(user_prompt: str, fname: str, fbytes: bytes):
+                        return await run.io_bound(
+                            persist_rfi_upload_to_case,
+                            case_id,
+                            user_prompt,
+                            fname,
+                            fbytes,
+                        )
+
+                    async def _respond_rfi_and_recalculate(answers_by_prompt, mesa_files_by_prompt):
+                        answers_dict = {
+                            i: str(answers_by_prompt.get(q, "") or "")
+                            for i, q in enumerate(pending_q)
+                        }
+                        files_dict = {
+                            i: mesa_files_by_prompt[q]
+                            for i, q in enumerate(pending_q)
+                            if mesa_files_by_prompt.get(q)
+                        }
                         historia_answers = {
                             q: (w.value or "") for q, w in historia_widgets.items()
                         }
@@ -2040,7 +2103,7 @@ def index_page():
                             ficha,
                             pending_q,
                             answers_dict,
-                            mesa_files_mem,
+                            files_dict,
                             historia_answers,
                             historia_files,
                         )
@@ -2057,6 +2120,7 @@ def index_page():
                         choice_options_for=_choice_options,
                         can_submit=can_save_expedient(),
                         on_respond_recalculate=_respond_rfi_and_recalculate,
+                        on_evidence_upload=_on_rfi_evidence_upload,
                     )
 
                     if (

@@ -77,9 +77,11 @@ def apply_user_resolutions_to_forensic_dict(
     *,
     resolved_edits: dict[str, str] | None = None,
     resolved_files: dict[str, tuple[str, bytes]] | None = None,
+    evidence_paths_by_prompt: dict[str, str] | None = None,
 ) -> dict:
     """Persiste respuestas de la mesa antes del re-peritaje (respaldo si el LLM no las copia)."""
     from utils.parsers import _is_substantive_answer
+    from utils.rfi_resolution import finalize_expert_requests_after_responses
 
     forensic = dict(prior_forensic or {})
     indexed: dict[str, dict] = {
@@ -116,20 +118,36 @@ def apply_user_resolutions_to_forensic_dict(
                 "Evidencia fotográfica adjunta en mesa de auditoría."
             )
     files_by_index = files_by_index or {}
+    ev_by_prompt = dict(evidence_paths_by_prompt or {})
     for index, question in enumerate(pending_questions or []):
         q = str(question or "").strip()
         if not q:
             continue
         answer = answers_by_index.get(index, "")
         answer = answer.strip() if isinstance(answer, str) else ""
+        ev_path = ev_by_prompt.get(q, "")
         if _is_substantive_answer(answer):
-            indexed[q] = {"pregunta_original": q, "respuesta_usuario": answer}
-        elif files_by_index.get(index):
-            indexed[q] = {
+            row = {"pregunta_original": q, "respuesta_usuario": answer, "is_resolved": True}
+            if ev_path:
+                row["evidence_url"] = ev_path
+            indexed[q] = row
+        elif files_by_index.get(index) or ev_path:
+            row = {
                 "pregunta_original": q,
                 "respuesta_usuario": "Evidencia fotográfica adjunta en mesa de auditoría.",
+                "is_resolved": True,
             }
+            if ev_path:
+                row["evidence_url"] = ev_path
+            indexed[q] = row
     forensic["preguntas_resueltas"] = list(indexed.values())
+    forensic = finalize_expert_requests_after_responses(
+        forensic,
+        pending_questions=pending_questions,
+        answers_by_index=answers_by_index,
+        files_by_index=files_by_index,
+        evidence_paths_by_prompt=ev_by_prompt,
+    )
     return forensic
 
 

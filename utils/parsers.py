@@ -567,7 +567,12 @@ def normalize_actionable_request(item) -> dict | None:
     request_type = str(raw.get("request_type") or "verificacion_visual").strip()
     if request_type not in ("necesita_foto", "necesita_medida", "verificacion_visual"):
         request_type = "verificacion_visual"
-    return {"user_prompt": user_prompt, "request_type": request_type}
+    return {
+        "user_prompt": user_prompt,
+        "request_type": request_type,
+        "evidence_url": str(raw.get("evidence_url") or "").strip(),
+        "is_resolved": bool(raw.get("is_resolved")),
+    }
 
 
 def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[dict]:
@@ -588,6 +593,8 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
     from agents.schemas import forensic_expert_requests_from_dict
 
     for item in forensic_expert_requests_from_dict(forensic):
+        if isinstance(item, dict) and item.get("is_resolved"):
+            continue
         view = normalize_actionable_request(item)
         if not view:
             try:
@@ -600,8 +607,14 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
             continue
         if view["user_prompt"] in resolved_prompts:
             continue
-        if _is_substantive_answer(answers.get(view["user_prompt"], "")):
+        prompt_key = view["user_prompt"]
+        if _is_substantive_answer(answers.get(prompt_key, "")):
             continue
+        if isinstance(item, dict):
+            req_type = str(item.get("request_type") or view.get("request_type") or "")
+            ev = str(item.get("evidence_url") or "").strip()
+            if req_type == "necesita_foto" and ev:
+                continue
         pending.append(view)
 
     if pending:
