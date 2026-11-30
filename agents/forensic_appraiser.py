@@ -18,6 +18,8 @@ from pydantic import ValidationError
 from agents.council_prompts import STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE
 from agents.forensic_epistemology import (
     FORENSIC_CATALOG_INFERENCE_DIRECTIVE,
+    FORENSIC_EXPERT_REQUESTS_DYNAMIC_COUNT_DIRECTIVE,
+    FORENSIC_EXPERT_REQUESTS_ZERO_REASONING_DIRECTIVE,
     FORENSIC_JSON_EXPERT_REQUESTS,
     FORENSIC_OPEN_ITEM_TYPE_DIRECTIVE,
     FORENSIC_PHYSICAL_RFI_ONLY_DIRECTIVE,
@@ -400,6 +402,8 @@ class UniversalForensicAgent:
 
         system = (
             f"{resolution_header}"
+            f"{FORENSIC_EXPERT_REQUESTS_ZERO_REASONING_DIRECTIVE}\n\n"
+            f"{FORENSIC_EXPERT_REQUESTS_DYNAMIC_COUNT_DIRECTIVE}\n\n"
             "Eres perito forense universal CH. Aplica estrictamente el protocolo disciplinar entregado. "
             "No inventes categorías fuera de la taxonomía dada. Devuelve SOLO JSON ForensicReport con todos los campos, "
             "incluyendo dimensions_mm (length, width, height, diameter en mm o null), "

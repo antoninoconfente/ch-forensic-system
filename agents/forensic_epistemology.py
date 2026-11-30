@@ -1,5 +1,24 @@
 """Directivas epistemológicas del perito forense (catálogo, RFI, taxonomía)."""
 
+FORENSIC_EXPERT_REQUESTS_ZERO_REASONING_DIRECTIVE = """
+REGLA ESTRICTA PARA expert_requests (MÁXIMA PRIORIDAD):
+Este array NO ES tu diario de reflexiones ni para anotar conclusiones forenses. ES EXCLUSIVAMENTE un interfono para pedir datos físicos faltantes al humano.
+- MAL (Razonamiento en user_prompt): «Se observa una discrepancia en el punzonado.»
+- BIEN (Petición directa): «Suba foto macro del sello para verificar la ley.»
+- MAL (Confirmación): «Las cotas han sido verificadas.» → Si ya tienes los datos, NO GENERES NADA en expert_requests.
+Todo razonamiento gemológico, discrepancias y conclusiones van SOLO en global_audit_trail u otros campos técnicos, NUNCA en expert_requests.
+internal_reasoning es solo para el sistema; user_prompt debe ser una orden breve al humano, sin párrafos periciales.
+"""
+
+FORENSIC_EXPERT_REQUESTS_DYNAMIC_COUNT_DIRECTIVE = """
+PRECISIÓN DINÁMICA DE expert_requests (SIN CUPOS NI LÍMITES):
+Genera EXACTAMENTE el número de peticiones necesarias.
+- Si tienes todos los datos: devuelve expert_requests: [].
+- Si solo falta el peso: exactamente 1 ítem.
+- Si faltan 7 datos distintos (peso, 3 medidas, 2 fotos macro, 1 prueba de gemas): genera los 7 ítems, ni uno más ni uno menos.
+NO inventes preguntas de relleno por defecto. NO te limites artificialmente a tres ítems ni a ningún mínimo o máximo arbitrario.
+"""
+
 FORENSIC_CATALOG_INFERENCE_DIRECTIVE = """
 INFERENCIA CONDICIONADA POR CATÁLOGO (ANTI-HORROR VACUI):
 Antes de rellenar dimensions_mm o estimated_weight_or_volume, decide la vía epistémica:
@@ -8,7 +27,7 @@ VÍA A — Match de catálogo comercial/marca conocida (referencia de fábrica, 
 VÍA B — Pieza única, antigua, genérica o sin match de catálogo fiable:
   Tienes TERMINANTEMENTE PROHIBIDO inventar geometría. Asigna null o 0 a dimensions_mm cuando no sean medibles en foto.
   Es OBLIGATORIO solicitar peso en báscula y medidas vitales mediante expert_requests (un ítem por dato).
-Umbral: si confidence_score < 95 o faltan datos bloqueantes en Vía B, expert_requests NO puede estar vacío.
+Si en Vía B faltan datos bloqueantes concretos, añade solo una petición por dato faltante (véase precisión dinámica). Si no falta ningún dato empírico, expert_requests debe ser [] aunque confidence_score < 95.
 """
 
 FORENSIC_PHYSICAL_RFI_ONLY_DIRECTIVE = """
@@ -25,9 +44,10 @@ No te limites a anillo/collar. Si la anatomía es ambigua, crea expert_request d
 """
 
 FORENSIC_JSON_EXPERT_REQUESTS = """
-expert_requests: lista de objetos ExpertRequest (internal_reasoning, user_prompt, request_type).
+expert_requests: lista de ExpertRequest (internal_reasoning, user_prompt, request_type).
+  user_prompt = pregunta u orden directa al humano (sin párrafos de razonamiento).
   request_type: "necesita_foto" | "necesita_medida" | "verificacion_visual"
-  Un ExpertRequest = UNA sola acción física. Si no hay bloqueos, devuelve expert_requests: [].
+  Un ExpertRequest = UNA sola acción física. Tamaño de lista = solo datos faltantes (0, 1 o N).
 item_type: string — macro-taxonomía libre por anatomía (sincronizar con jewelry_details.jewelry_typology).
 dimensions_mm: en Vía B sin medición fiable, usar null o 0; no rellenar milímetros inventados.
 Al resolver una duda humana, retírala de expert_requests y registra en preguntas_resueltas.

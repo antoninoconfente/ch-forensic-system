@@ -235,7 +235,8 @@ class ActionableRequest(BaseModel):
     )
     user_prompt: str = Field(
         description=(
-            "Fase 2: Una sola petición clara con anclaje visual (colores/formas de la foto)."
+            "Fase 2: Una sola petición directa al humano (peso, mm, foto macro). Sin párrafos de "
+            "razonamiento ni confirmaciones forenses."
         ),
     )
     request_type: ActionableRequestType = Field(
@@ -393,7 +394,12 @@ class ForensicReport(BaseModel):
     )
     expert_requests: list[ExpertRequest] = Field(
         default_factory=list,
-        description="Lista exclusiva de peticiones RFI al perito (peso, medidas, tipología, foto macro).",
+        description=(
+            "Lista ESTRICTA y DINÁMICA de preguntas directas al humano. Solicitar solo datos empíricos "
+            "(peso, mm, fotos macro). Prohibido incluir razonamientos o confirmaciones. El tamaño de la "
+            "lista debe ser exacto a la necesidad: 0 si no falta nada, 1 si falta una cosa, o 'N' si "
+            "faltan varias. No inventar relleno."
+        ),
     )
     global_audit_trail: list[str] = Field(
         default_factory=list,

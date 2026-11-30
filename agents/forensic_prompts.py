@@ -66,7 +66,7 @@ Si no hay bloqueos físicos, devuelve expert_requests: [].
 
 FORENSIC_JSON_ACTIONABLE_FIELDS = """
 expert_requests: lista de ExpertRequest (internal_reasoning, user_prompt, request_type).
-Cada elemento es petición atómica. Rellena expert_requests si confidence_score < 95 o faltan datos bloqueantes en Vía B.
+Cada elemento es petición atómica. Rellena expert_requests solo por cada dato empírico faltante (0, 1 o N ítems; sin relleno ni cupo de 3).
 item_type: string macro-taxonomía libre (sincronizar con jewelry_details.jewelry_typology).
 """
 
