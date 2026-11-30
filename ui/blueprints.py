@@ -3,7 +3,18 @@ import html
 # ==========================================
 # CATÁLOGOS TÉCNICOS DE ALTA JOYERÍA
 # ==========================================
-JEWELRY_TYPES = ["Anillo / Sortija", "Pulsera / Brazalete", "Collar / Colgante", "Otro / Objeto"]
+JEWELRY_TYPES = [
+    "Anillo / Sortija",
+    "Alianza / Banda",
+    "Pulsera / Brazalete",
+    "Collar / Colgante",
+    "Pendiente / Aretes",
+    "Broche / Pin",
+    "Gemelos / Mancuernillas",
+    "Tiara / Diadema",
+    "Reloj de pulsera / Pocket watch",
+    "Otro / Objeto",
+]
 
 RING_SHANK_PROFILES = [
     "Sello / Signet (Superficie lisa o cabujón incrustado)",
@@ -237,6 +248,14 @@ def resolve_jewelry_family(jewelry_type: str) -> str:
     t = _semantic_blob(jewelry_type)
     if any(w in t for w in ("pulsera", "brazalete", "esclava", "bracelet", "wristband")):
         return "bracelet"
+    if any(w in t for w in ("broche", "pin", "alfiler")):
+        return "other"
+    if any(w in t for w in ("gemelo", "gemelos", "mancuernilla", "cufflink")):
+        return "other"
+    if any(w in t for w in ("tiara", "diadema", "corona")):
+        return "other"
+    if any(w in t for w in ("pendiente", "arete", "aro", "earring")) and "anillo" not in t:
+        return "other"
     if any(w in t for w in ("collar", "colgante", "gargantilla", "cadena", "necklace", "pendant", "colg")):
         return "necklace"
     if any(w in t for w in ("anillo", "sortija", "ring", "alianza", "signet", "sello", "sortijas")):

@@ -34,10 +34,23 @@ En joyería con engastes múltiples contabiliza solo piedras visibles o inferibl
 Las hipótesis de material (ej. zafiro vs cuarzo) se documentan en global_audit_trail, nunca como pseudo-preguntas en recomendaciones.
 """
 
+FORENSIC_RFI_DIRECTIVE = """
+DIRECTIVA DE PAUSA Y PREGUNTA (RFI):
+Tienes prohibido inventar el gramaje exacto de un metal precioso, las medidas de una perla o la tipología de un objeto inidentificable.
+Si detectas oro/plata/platino y no te han dado el peso, o si la anatomía del objeto es abstracta o ambigua, activa requires_expert_input = true y formula tu duda clara en expert_question.
+Si el usuario ya aportó esa evidencia (notas, expert_evidence, preguntas_resueltas), asúmela y NO pauses (requires_expert_input = false).
+No uses requires_expert_input para dudas que puedas resolver con una sola foto adicional: esas van en recomendaciones (ActionableRequest).
+"""
+
+FORENSIC_JSON_RFI_FIELDS = """
+requires_expert_input: boolean — true solo para bloqueos duros (peso en gramos ausente con metal noble visible, tipología imposible de inferir, medida interna oculta).
+expert_question: string — una sola pregunta directa al perito humano (visible en Mesa de Auditoría). Vacío si requires_expert_input es false.
+"""
+
 FORENSIC_JSON_JEWELRY_DETAILS = """
 jewelry_details: objeto opcional (joyería) con jewelry_typology, ring_style y setting_type como TEXTO LIBRE:
   ANCLAJE VISUAL ESTRICTO: Antes de definir la tipología o el estilo, observa la anatomía física básica del objeto. Si tiene un aro diseñado para un dedo humano, ES UN ANILLO o SORTIJA. Tienes TERMINANTEMENTE PROHIBIDO clasificarlo como pulsera, brazalete o collar. Usa tu taxonomía abierta (ej. Signet ring, Solitario) EXCLUSIVAMENTE dentro de la categoría física correcta que estés observando.
-  jewelry_typology — Ej.: Anillo, Sortija, Sello / Signet ring, Alianza… (nunca pulsera/collar si la anatomía es anillo)
+  jewelry_typology — Macro-taxonomía libre por anatomía: Broche, Gemelos, Pendientes, Tiara, Anillo, Sortija, Pulsera, Collar… (nunca pulsera/collar si la anatomía es anillo)
   ring_style — Ej.: Solitario, Sello / Signet, Halo, Tresillo, Toi et Moi, Art Decó… (término exacto permitido)
   setting_type — Engaste real observado; no fuerces Pavé/Micro pavé si la pieza es sello macizo o cabujón único
 Replica los valores clave también en key_attributes (ring_style, setting_type, tipologia_objeto) para compatibilidad.

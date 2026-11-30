@@ -107,6 +107,7 @@ from utils.discipline import (
     spec_value_is_present,
 )
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
+from utils.rfi_workflow import case_awaiting_expert, resolve_expert_rfi_question
 from utils.user_notify import notify_ai_error, notify_ai_errors
 from utils.markdown_format import renumber_markdown_headers
 from utils.parsers import (
@@ -383,8 +384,13 @@ def _case_is_draft(case_id: str) -> bool:
     return bool(case_id) and case_id in _DRAFT_CASES
 
 
-def _case_archive_state(case_id: str) -> tuple[str, str]:
+def _case_archive_state(case_id: str, metadata: dict | None = None) -> tuple[str, str]:
     """Etiqueta de cabecera y clase CSS editorial del badge."""
+    meta = dict(metadata or {})
+    if case_id and not meta:
+        meta = dict(get_case_view_model(case_id) or cloud_case_metadata(case_id) or {})
+    if case_awaiting_expert(meta):
+        return "PAUSA · DATOS DEL PERITO (RFI)", "awaiting"
     if _case_is_draft(case_id):
         return "BORRADOR EN MEMORIA (NO GUARDADO)", "draft"
     row = get_case(case_id) if case_id else None
@@ -504,11 +510,17 @@ def _build_autosave_payload(
     suggested = (investigation.get("draft_extras") or {}).get("suggested_status") or investigation.get(
         "suggested_status"
     )
-    if str(suggested or "").lower() == "dictaminado" or str(payload.get("status") or "").lower() == "dictaminado":
+    if investigation.get("rfi_paused") or draft_extras.get("pending_rfi"):
+        payload["status"] = "awaiting_expert"
+        payload["workflow_state"] = draft_extras.get("workflow_state") or "AWAITING_EXPERT"
+        payload["pending_rfi"] = str(draft_extras.get("pending_rfi") or "").strip()
+    elif str(suggested or "").lower() == "dictaminado" or str(payload.get("status") or "").lower() == "dictaminado":
         payload["status"] = "dictaminado"
         payload["workflow_state"] = payload.get("workflow_state") or "DICTAMINADO"
     elif str(payload.get("status") or "").lower() != "dictaminado":
         payload["status"] = "draft"
+    if draft_extras.get("workflow_state") and not investigation.get("rfi_paused"):
+        payload["workflow_state"] = draft_extras.get("workflow_state")
     return payload
 
 
@@ -793,6 +805,10 @@ def append_expert_evidence_and_recalculate(
         }
     )
     stored["expert_evidence"] = entries
+    from utils.rfi_workflow import WORKFLOW_PROCESSING, apply_rfi_pause_to_metadata, clear_rfi_pause_from_metadata
+
+    stored = clear_rfi_pause_from_metadata(stored)
+    stored["workflow_state"] = WORKFLOW_PROCESSING
 
     allow_net = case_id not in _DRAFT_CASES
     images = _analysis_image_paths(case_id, stored.get("evidence_urls") or [], allow_network=allow_net)
@@ -845,6 +861,16 @@ def append_expert_evidence_and_recalculate(
     if investigation.get("global_audit_trail"):
         stored["global_audit_trail"] = investigation["global_audit_trail"]
     stored["expert_evidence"] = entries
+    if investigation.get("rfi_paused") or extras.get("pending_rfi"):
+        stored = apply_rfi_pause_to_metadata(
+            stored,
+            question=str(extras.get("pending_rfi") or ""),
+            forensic_report=stored.get("forensic_report"),
+        )
+    else:
+        stored.pop("pending_rfi", None)
+        if str(stored.get("status") or "").lower() == "awaiting_expert":
+            stored["status"] = "draft"
     propagate_audit_trail_to_root(stored)
     sync_master_global_audit_trail(stored)
     if extras.get("cad_blueprint"):
@@ -1482,6 +1508,12 @@ def index_page():
                                 )
                                 investigation = await run.io_bound(council_fn)
                                 notify_ai_errors(investigation.get("ai_connection_errors"))
+                                if investigation.get("rfi_paused"):
+                                    ui.notify(
+                                        "⏸ Tasación pausada: responda el RFI en Mesa de Auditoría (pestaña II).",
+                                        type="warning",
+                                        timeout=12000,
+                                    )
                                 dictamen_text = renumber_markdown_headers(
                                     investigation.get("dictamen_text", "")
                                 )
@@ -1728,7 +1760,12 @@ def index_page():
 
         render_top_bar(f"REF // {case_id}")
 
-        archive_label, archive_variant = _case_archive_state(case_id)
+        awaiting_rfi = case_awaiting_expert(case_metadata)
+        pending_rfi = str(case_metadata.get("pending_rfi") or "").strip()
+        if not pending_rfi and awaiting_rfi:
+            pending_rfi = resolve_expert_rfi_question(case_metadata.get("forensic_report"))
+
+        archive_label, archive_variant = _case_archive_state(case_id, case_metadata)
         needs_archive = _case_needs_archive(case_id, case_metadata)
 
         with ui.row().classes("w-full justify-between items-end pb-5 border-b border-[#141413] gap-6"):
@@ -1781,7 +1818,12 @@ def index_page():
                         ui.html(f"<span class='editorial-serif text-xl'>{html.escape(val_info['auction'])}</span>")
                 with ui.column().classes("items-end gap-0"):
                     ui.html("<span class='micro-coord'>VALOR DE MERCADO SECUNDARIO</span>")
-                    ui.html(f"<span class='editorial-serif text-3xl'>{html.escape(price_banner)}</span>")
+                    if awaiting_rfi:
+                        ui.html(
+                            "<span class='editorial-serif text-2xl text-[#8c6d28]'>⏸ Pausada</span>"
+                        )
+                    else:
+                        ui.html(f"<span class='editorial-serif text-3xl'>{html.escape(price_banner)}</span>")
 
                 async def export_dossier_pdf():
                     ui.notify("Maquetando dossier editorial...", type="info")
@@ -1891,6 +1933,10 @@ def index_page():
         for lbl, val in findings:
             if spec_value_is_present(val):
                 ficha_rows_list.append((lbl, val))
+        if awaiting_rfi:
+            ficha_rows_list = [
+                row for row in ficha_rows_list if row[0] not in ("Liquidación", "Subasta", "Mercado Minorista")
+            ]
 
         active_tab = state.get("detail_tab", "sintesis")
 
@@ -1917,11 +1963,20 @@ def index_page():
         with ui.column().classes("w-full py-8 gap-6"):
             if active_tab == "sintesis":
                 with ui.column().classes("w-full gap-8 max-w-4xl"):
+                    if awaiting_rfi:
+                        ui.html(
+                            "<div class='w-full p-4 border border-[#141413] bg-[#F8F6F2]'>"
+                            "<p class='m-0 text-[#141413] font-medium'>"
+                            "⏸️ Tasación pausada: el Laboratorio requiere datos físicos.</p>"
+                            "<p class='m-0 mt-2 text-[#625E57] text-sm'>"
+                            "Responda en la <strong>Mesa de Auditoría</strong> (pestaña II) "
+                            "mediante «Aportar Prueba Pericial».</p></div>"
+                        )
                     ui.html("<span class='micro-coord'>LECTURA PERICIAL — SIN EDICIÓN</span>")
                     ui.markdown(categorized.get("sintesis") or dictamen_text).classes(
                         "editorial-reader w-full"
                     )
-                    if categorized.get("mercado"):
+                    if categorized.get("mercado") and not awaiting_rfi:
                         ui.html("<span class='micro-coord mt-2'>VALORACIÓN Y COINCIDENCIAS DE MERCADO</span>")
                         ui.markdown(categorized["mercado"]).classes("editorial-reader w-full")
 
@@ -1952,6 +2007,7 @@ def index_page():
                         expert_evidence=case_metadata.get("expert_evidence") or [],
                         can_submit=can_save_expedient(),
                         on_attach_and_recalculate=_expert_evidence_recalc,
+                        pending_rfi=pending_rfi,
                     )
 
                     historia_widgets: dict[str, object] = {}
@@ -2143,6 +2199,11 @@ def index_page():
                     cad_status
 
             elif active_tab == "mercado":
+                if awaiting_rfi:
+                    ui.html(
+                        "<p class='micro-coord text-[#8c6d28] m-0'>"
+                        "⏸ Tasación MoE pausada hasta resolver el RFI en Mesa de Auditoría.</p>"
+                    )
                 mkt_status = ui.label("").classes("micro-coord text-[#8c6d28] hidden")
                 with ui.row().classes("w-full justify-between items-center pb-3 border-b border-[#141413]"):
                     ui.html("<span class='micro-coord'>VALORACIÓN ECONOMÉTRICA, HIPÓTESIS DE PIEDRAS Y BUYER SEARCH</span>")

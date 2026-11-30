@@ -8,6 +8,15 @@ FORMAL_ARCHIVE_STATUSES = frozenset({"active", "archived", "consolidated"})
 WORKFLOW_DICTAMINADO = "DICTAMINADO"
 WORKFLOW_EN_EVALUACION = "EN_EVALUACION"
 
+try:
+    from utils.rfi_workflow import WORKFLOW_AWAITING_EXPERT, case_awaiting_expert
+except ImportError:
+    WORKFLOW_AWAITING_EXPERT = "AWAITING_EXPERT"
+
+    def case_awaiting_expert(metadata: dict | None) -> bool:
+        meta = metadata or {}
+        return str(meta.get("workflow_state") or "").upper() == WORKFLOW_AWAITING_EXPERT
+
 
 def market_valuation_is_computed(market: dict | None) -> bool:
     if not isinstance(market, dict):
@@ -33,6 +42,9 @@ def apply_expedient_state_transition(metadata: dict, dictamen_text: str = "") ->
     meta = dict(metadata or {})
     status = str(meta.get("status") or "").lower()
     if status in FORMAL_ARCHIVE_STATUSES:
+        return meta
+    if case_awaiting_expert(meta) or str(meta.get("workflow_state") or "").upper() == WORKFLOW_AWAITING_EXPERT:
+        meta.setdefault("workflow_state", WORKFLOW_AWAITING_EXPERT)
         return meta
 
     text = dictamen_text or meta.get("dictamen_text") or ""

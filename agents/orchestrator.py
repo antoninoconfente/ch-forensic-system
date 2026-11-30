@@ -21,6 +21,13 @@ from agents.schemas import (
 )
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
 from utils.expedient_workflow import apply_expedient_state_transition
+from utils.rfi_workflow import (
+    WORKFLOW_AWAITING_EXPERT,
+    apply_rfi_pause_to_metadata,
+    build_rfi_pause_dictamen,
+    forensic_requests_rfi_pause,
+    resolve_expert_rfi_question,
+)
 from utils.expert_evidence import (
     build_expert_resolution_prompt_block,
     expert_evidence_image_paths,
@@ -574,6 +581,54 @@ class ExpertCouncilOrchestrator:
             except ValidationError as exc:
                 _record_ai_failure(ai_connection_errors, "Validación forense (Pydantic)", exc)
                 parsed_forensic = None
+
+        if parsed_forensic is not None and forensic_requests_rfi_pause(parsed_forensic):
+            rfi_question = resolve_expert_rfi_question(parsed_forensic)
+            _council_log(f"[RFI] Pausa dinámica activada — no se ejecuta tasación · {rfi_question[:160]}")
+            forensic_dump = _forensic_report_dict(parsed_forensic)
+            dictamen_text = build_rfi_pause_dictamen(
+                rfi_question,
+                technical_summary=parsed_forensic.technical_summary or "",
+            )
+            dictamen_text = _append_forensic_dictamen(dictamen_text, parsed_forensic)
+            dictamen_text = renumber_markdown_headers(dictamen_text)
+            draft_extras: dict = {
+                "domain_taxonomy": parsed_forensic.taxonomy_key,
+                "forensic_report": forensic_dump,
+                "cad_blueprint": _merge_cad_seed(parsed_forensic),
+                "object_description_hint": parsed_forensic.category_name,
+                "successful_queries": successful_queries,
+                "expert_evidence": expert_entries,
+                "pending_rfi": rfi_question,
+                "workflow_state": WORKFLOW_AWAITING_EXPERT,
+                "suggested_status": "awaiting_expert",
+            }
+            pipeline_meta = apply_rfi_pause_to_metadata(
+                {
+                    **prior_extras,
+                    "forensic_report": forensic_dump,
+                    "expert_evidence": expert_entries,
+                    "question_answers": prior_extras.get("question_answers") or {},
+                    "resolved_questions": prior_extras.get("resolved_questions") or [],
+                },
+                question=rfi_question,
+                forensic_report=forensic_dump,
+            )
+            draft_extras["workflow_state"] = pipeline_meta.get("workflow_state")
+            draft_extras["pending_rfi"] = pipeline_meta.get("pending_rfi")
+            return {
+                "dictamen_text": dictamen_text,
+                "forensic_report": forensic_dump,
+                "market_valuation_report": None,
+                "logistics_arbitrage_report": None,
+                "draft_extras": draft_extras,
+                "workflow_state": WORKFLOW_AWAITING_EXPERT,
+                "suggested_status": "awaiting_expert",
+                "master_global_audit_trail": pipeline_meta.get("master_global_audit_trail"),
+                "global_audit_trail": pipeline_meta.get("global_audit_trail"),
+                "ai_connection_errors": ai_connection_errors,
+                "rfi_paused": True,
+            }
 
         _council_log("[CONSEJO 2/3] Inteligencia de mercado · RAG galería + catálogos web")
         try:

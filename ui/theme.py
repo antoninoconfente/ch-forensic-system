@@ -101,6 +101,11 @@ h1, h2, h3, h4, .editorial-serif {
     border-color: var(--hairline);
     color: var(--muted);
 }
+.editorial-status-badge--awaiting {
+    border-color: #8c6d28;
+    color: #8c6d28;
+    background: #fff8e8;
+}
 
 .editorial-btn-sm {
     background-color: transparent !important;
