@@ -108,11 +108,13 @@ from utils.discipline import (
     spec_value_is_present,
 )
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
+from agents.schemas import expert_request_direct_question
 from utils.rfi_workflow import (
     WORKFLOW_PROCESSING,
     apply_rfi_pause_to_metadata,
     case_awaiting_expert,
     clear_rfi_pause_from_metadata,
+    expert_rfi_channel_visible,
     resolve_rfi_workflow_state,
 )
 from utils.user_notify import notify_ai_error, notify_ai_errors
@@ -1837,7 +1839,7 @@ def index_page():
 
         render_top_bar(f"REF // {case_id}")
 
-        awaiting_rfi = case_awaiting_expert(case_metadata)
+        awaiting_rfi = expert_rfi_channel_visible(case_metadata)
         rfi_processing = bool(state.get("detail_rfi_processing"))
 
         archive_label, archive_variant = _case_archive_state(case_id, case_metadata)
@@ -1989,7 +1991,8 @@ def index_page():
 
         det_alerts, _ = parse_dictamen_sections(dictamen_text)
         pending_actionable = pending_actionable_requests(case_metadata, det_alerts)
-        pending_q = [rec.get("user_prompt", "") for rec in pending_actionable]
+        pending_q = [expert_request_direct_question(rec) for rec in pending_actionable if expert_request_direct_question(rec)]
+        rfi_channel_visible = expert_rfi_channel_visible(case_metadata)
         categorized = _deduplicate_and_Categorize_dictamen(dictamen_text)
         findings = executive_findings(dictamen_text)
 
@@ -2091,95 +2094,41 @@ def index_page():
                         on_attach_and_recalculate=_expert_evidence_recalc,
                     )
 
-                    historia_widgets: dict[str, object] = {}
-                    historia_files: dict[str, tuple[str, bytes]] = {}
-                    has_historial = render_resolved_requests_history(
-                        discipline_ctx,
-                        question_answers=ficha.get("question_answers") or {},
-                        widgets_out=historia_widgets,
-                        files_out=historia_files,
-                    )
-
-                    async def _on_rfi_evidence_upload(user_prompt: str, fname: str, fbytes: bytes):
-                        return await run.io_bound(
-                            persist_rfi_upload_to_case,
-                            case_id,
-                            user_prompt,
-                            fname,
-                            fbytes,
+                    if rfi_channel_visible:
+                        historia_widgets: dict[str, object] = {}
+                        historia_files: dict[str, tuple[str, bytes]] = {}
+                        has_historial = render_resolved_requests_history(
+                            discipline_ctx,
+                            question_answers=ficha.get("question_answers") or {},
+                            widgets_out=historia_widgets,
+                            files_out=historia_files,
                         )
 
-                    async def _respond_rfi_and_recalculate(answers_by_prompt, mesa_files_by_prompt):
-                        state["detail_rfi_processing"] = True
-                        refresh_ui()
-                        updated = ""
-                        try:
-                            answers_dict = {
-                                i: str(answers_by_prompt.get(q, "") or "")
-                                for i, q in enumerate(pending_q)
-                            }
-                            files_dict = {
-                                i: list(mesa_files_by_prompt.get(q) or [])
-                                for i, q in enumerate(pending_q)
-                                if mesa_files_by_prompt.get(q)
-                            }
-                            historia_answers = {
-                                q: (w.value or "") for q, w in historia_widgets.items()
-                            }
-                            updated = await run.io_bound(
-                                commit_ficha_answers,
+                        async def _on_rfi_evidence_upload(user_prompt: str, fname: str, fbytes: bytes):
+                            return await run.io_bound(
+                                persist_rfi_upload_to_case,
                                 case_id,
-                                folder_path,
-                                ficha,
-                                pending_q,
-                                answers_dict,
-                                files_dict,
-                                historia_answers,
-                                historia_files,
+                                user_prompt,
+                                fname,
+                                fbytes,
                             )
-                        finally:
-                            state["detail_rfi_processing"] = False
-                        if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
-                            refresh_ui()
-                            return updated
-                        state["last_dictamen"] = updated
-                        stored = get_case_view_model(case_id) or {}
-                        stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
-                        if case_id in _DRAFT_CASES:
-                            _DRAFT_CASES[case_id] = stored
-                        elif get_case(case_id):
-                            _finalize_cloud_case(
-                                case_id,
-                                stored,
-                                updated,
-                                list(stored.get("evidence_urls") or evidence_paths),
-                            )
-                        safe_ui_notify(
-                            "Respuestas enviadas y tasación recalculada",
-                            type="positive",
-                        )
-                        refresh_ui()
-                        return updated
 
-                    render_reactive_expert_requests_panel(
-                        pending_actionable=pending_actionable,
-                        question_answers=ficha.get("question_answers") or {},
-                        choice_options_for=_choice_options,
-                        can_submit=can_save_expedient(),
-                        on_respond_recalculate=_respond_rfi_and_recalculate,
-                        on_evidence_upload=_on_rfi_evidence_upload,
-                    )
+                        async def _respond_rfi_and_recalculate(answers_by_prompt, mesa_files_by_prompt):
+                            from utils.expedient_workflow import apply_expedient_state_transition
 
-                    if (
-                        can_save_expedient()
-                        and has_historial
-                        and not pending_actionable
-                        and historia_widgets
-                    ):
-                        async def _submit_historia_only() -> None:
                             state["detail_rfi_processing"] = True
                             refresh_ui()
+                            updated = ""
                             try:
+                                answers_dict = {
+                                    i: str(answers_by_prompt.get(q, "") or "")
+                                    for i, q in enumerate(pending_q)
+                                }
+                                files_dict = {
+                                    i: list(mesa_files_by_prompt.get(q) or [])
+                                    for i, q in enumerate(pending_q)
+                                    if mesa_files_by_prompt.get(q)
+                                }
                                 historia_answers = {
                                     q: (w.value or "") for q, w in historia_widgets.items()
                                 }
@@ -2188,21 +2137,21 @@ def index_page():
                                     case_id,
                                     folder_path,
                                     ficha,
-                                    [],
-                                    {},
-                                    {},
+                                    pending_q,
+                                    answers_dict,
+                                    files_dict,
                                     historia_answers,
                                     historia_files,
                                 )
                             finally:
                                 state["detail_rfi_processing"] = False
                             if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
-                                safe_ui_notify(str(updated), type="negative")
                                 refresh_ui()
-                                return
+                                return updated
                             state["last_dictamen"] = updated
                             stored = get_case_view_model(case_id) or {}
                             stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
+                            stored = apply_expedient_state_transition(stored, updated)
                             if case_id in _DRAFT_CASES:
                                 _DRAFT_CASES[case_id] = stored
                             elif get_case(case_id):
@@ -2213,20 +2162,82 @@ def index_page():
                                     list(stored.get("evidence_urls") or evidence_paths),
                                 )
                             safe_ui_notify(
-                                "Historial actualizado y peritaje recalculado",
+                                "Respuestas enviadas y tasación recalculada",
                                 type="positive",
                             )
                             refresh_ui()
+                            return updated
 
-                        ui.button(
-                            "Actualizar historial y Recalcular",
-                            on_click=_submit_historia_only,
-                        ).props("color=primary").classes("w-full mt-4")
-                    elif (pending_actionable or has_historial) and not can_save_expedient():
-                        ui.html(
-                            "<p class='micro-coord text-[#625E57] m-0'>"
-                            "Resolución de dudas reservada a analistas y administradores.</p>"
+                        render_reactive_expert_requests_panel(
+                            pending_actionable=pending_actionable,
+                            question_answers=ficha.get("question_answers") or {},
+                            choice_options_for=_choice_options,
+                            can_submit=can_save_expedient(),
+                            on_respond_recalculate=_respond_rfi_and_recalculate,
+                            on_evidence_upload=_on_rfi_evidence_upload,
+                            channel_visible=True,
                         )
+
+                        if (
+                            can_save_expedient()
+                            and has_historial
+                            and not pending_actionable
+                            and historia_widgets
+                        ):
+                            async def _submit_historia_only() -> None:
+                                from utils.expedient_workflow import apply_expedient_state_transition
+
+                                state["detail_rfi_processing"] = True
+                                refresh_ui()
+                                try:
+                                    historia_answers = {
+                                        q: (w.value or "") for q, w in historia_widgets.items()
+                                    }
+                                    updated = await run.io_bound(
+                                        commit_ficha_answers,
+                                        case_id,
+                                        folder_path,
+                                        ficha,
+                                        [],
+                                        {},
+                                        {},
+                                        historia_answers,
+                                        historia_files,
+                                    )
+                                finally:
+                                    state["detail_rfi_processing"] = False
+                                if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
+                                    safe_ui_notify(str(updated), type="negative")
+                                    refresh_ui()
+                                    return
+                                state["last_dictamen"] = updated
+                                stored = get_case_view_model(case_id) or {}
+                                stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
+                                stored = apply_expedient_state_transition(stored, updated)
+                                if case_id in _DRAFT_CASES:
+                                    _DRAFT_CASES[case_id] = stored
+                                elif get_case(case_id):
+                                    _finalize_cloud_case(
+                                        case_id,
+                                        stored,
+                                        updated,
+                                        list(stored.get("evidence_urls") or evidence_paths),
+                                    )
+                                safe_ui_notify(
+                                    "Historial actualizado y peritaje recalculado",
+                                    type="positive",
+                                )
+                                refresh_ui()
+
+                            ui.button(
+                                "Actualizar historial y Recalcular",
+                                on_click=_submit_historia_only,
+                            ).props("color=primary").classes("w-full mt-4")
+                        elif (pending_actionable or has_historial) and not can_save_expedient():
+                            ui.html(
+                                "<p class='micro-coord text-[#625E57] m-0'>"
+                                "Resolución de dudas reservada a analistas y administradores.</p>"
+                            )
 
             elif active_tab == "gemologia":
                 jewelry_ui_state = {

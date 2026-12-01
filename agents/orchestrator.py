@@ -297,7 +297,7 @@ def _forensic_protocol_block(report: ForensicReport, rubric_version: int | None 
         base = base.rstrip() + "\n" + serial_ctx
     if report.expert_requests:
         user_lines = "\n".join(
-            f"  {i}. [{r.request_type}] {r.direct_question_max_15_words}"
+            f"  {i}. [{r.request_type}] {r.direct_question}"
             for i, r in enumerate(report.expert_requests, 1)
         )
         base = (
@@ -433,7 +433,7 @@ def _append_forensic_dictamen(dictamen_text: str, report: ForensicReport) -> str
     if report.expert_requests:
         block += "\n**Peticiones al perito:**\n"
         block += "\n".join(
-            f"{i}. {r.direct_question_max_15_words}" for i, r in enumerate(report.expert_requests, 1)
+            f"{i}. {r.direct_question}" for i, r in enumerate(report.expert_requests, 1)
         )
         block += "\n"
     block += _forensic_serial_dictamen_appendix(report)
@@ -936,7 +936,9 @@ class ExpertCouncilOrchestrator:
             "dictamen_text": refreshed_dictamen,
             "market_valuation_report": stored.get("market_valuation_report"),
             "workflow_state": stored.get("workflow_state"),
-            "suggested_status": stored.get("status") if stored.get("workflow_state") == "DICTAMINADO" else None,
+            "suggested_status": stored.get("status")
+            if str(stored.get("workflow_state") or "").upper() in ("DICTAMINADO", "COMPLETED")
+            else None,
             "global_audit_trail": stored.get("global_audit_trail"),
             "master_global_audit_trail": stored.get("master_global_audit_trail"),
             "successful_queries": stored.get("successful_queries"),

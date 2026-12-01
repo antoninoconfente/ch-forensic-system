@@ -69,7 +69,12 @@ def apply_expedient_state_transition(metadata: dict, dictamen_text: str = "") ->
 
     if not pending and market_valuation_is_computed(market):
         meta["status"] = "dictaminado"
-        meta["workflow_state"] = WORKFLOW_DICTAMINADO
+        try:
+            from utils.rfi_workflow import WORKFLOW_COMPLETED
+
+            meta["workflow_state"] = WORKFLOW_COMPLETED
+        except ImportError:
+            meta["workflow_state"] = WORKFLOW_DICTAMINADO
     else:
         meta["workflow_state"] = WORKFLOW_EN_EVALUACION
     return meta

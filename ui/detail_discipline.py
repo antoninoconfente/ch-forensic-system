@@ -41,7 +41,7 @@ from ui.blueprints import (
     resolve_shank_blueprint_key,
 )
 from ui.theme import editorial_button
-from agents.schemas import format_valuation_band
+from agents.schemas import expert_request_direct_question, format_valuation_band
 from utils.nicegui_lifecycle import safe_ui_classes, safe_ui_set_text
 from utils.rfi_resolution import evidence_urls_for_request
 from utils.discipline import (
@@ -348,8 +348,11 @@ def render_reactive_expert_requests_panel(
     can_submit: bool,
     on_respond_recalculate: Callable[..., object],
     on_evidence_upload: Callable[[str, str, bytes], object] | None = None,
+    channel_visible: bool = True,
 ) -> None:
     """Canal reactivo RFI: itera expert_requests pendientes y un único desbloqueo maestro."""
+    if not channel_visible:
+        return
     answers_map = question_answers if isinstance(question_answers, dict) else {}
     ui.html("<span class='micro-coord mt-2'>/// CANAL REACTIVO — DUDAS DEL LABORATORIO</span>")
 
@@ -364,12 +367,7 @@ def render_reactive_expert_requests_panel(
         )
     else:
         for idx, rec in enumerate(pending_actionable):
-            user_prompt = str(
-                rec.get("direct_question_max_15_words")
-                or rec.get("direct_question")
-                or rec.get("user_prompt")
-                or ""
-            ).strip()
+            user_prompt = expert_request_direct_question(rec)
             request_type = str(
                 rec.get("request_type", "verificacion_visual") or "verificacion_visual"
             )

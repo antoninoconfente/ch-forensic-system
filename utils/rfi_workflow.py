@@ -6,6 +6,7 @@ from utils.parsers import pending_actionable_requests
 
 WORKFLOW_AWAITING_EXPERT = "AWAITING_EXPERT"
 WORKFLOW_PROCESSING = "PROCESSING"
+WORKFLOW_COMPLETED = "COMPLETED"
 WORKFLOW_EN_EVALUACION = "EN_EVALUACION"
 
 
@@ -24,6 +25,17 @@ def case_awaiting_expert(metadata: dict | None) -> bool:
     meta.pop("pending_rfi", None)
     dictamen = str(meta.get("dictamen_text") or "")
     return should_pause_for_forensic_rfi(meta, alerts_text=dictamen)
+
+
+def expert_rfi_channel_visible(metadata: dict | None) -> bool:
+    """True solo en pausa RFI activa (canal reactivo de dudas en UI)."""
+    meta = dict(metadata or {})
+    ws = str(meta.get("workflow_state") or "").upper()
+    if ws in (WORKFLOW_PROCESSING, WORKFLOW_COMPLETED, WORKFLOW_EN_EVALUACION, "DICTAMINADO"):
+        return False
+    if str(meta.get("status") or "").lower() in ("dictaminado", "active", "archived", "consolidated"):
+        return False
+    return case_awaiting_expert(meta)
 
 
 def apply_rfi_pause_to_metadata(metadata: dict, *, forensic_report: dict | None = None) -> dict:

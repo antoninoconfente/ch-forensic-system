@@ -571,8 +571,8 @@ def normalize_actionable_request(item) -> dict | None:
         user_prompt = expert_request_direct_question(raw)
     except ImportError:
         user_prompt = str(
-            raw.get("direct_question_max_15_words")
-            or raw.get("direct_question")
+            raw.get("direct_question")
+            or raw.get("direct_question_max_15_words")
             or raw.get("user_prompt")
             or ""
         ).strip()

@@ -427,7 +427,7 @@ class UniversalForensicAgent:
             f"{FORENSIC_CONTINUOUS_LEARNING_DIRECTIVE}\n\n"
             f"{VISUAL_ANCHORING_DIRECTIVE}\n"
             "Usa anomalies_detected y new_protocol_insights solo para hallazgos técnicos; "
-            "las peticiones al perito van SOLO en expert_requests (ExpertRequest), cada una con direct_question_max_15_words. "
+            "las peticiones al perito van SOLO en expert_requests (ExpertRequest), cada una con direct_question. "
             "El impacto económico y de confianza solo en global_audit_trail.\n\n"
             f"{STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE}"
         )
@@ -465,7 +465,7 @@ class UniversalForensicAgent:
                         f"\n\n=== CORRECCIÓN OBLIGATORIA (validación esquema) ===\n{exc}\n"
                         "Si has_factory_serial=true, serial_decoding debe incluir los cuatro campos "
                         "y serial_authenticity_impact debe contener valida, contradice o indeterminado. "
-                        "cada ExpertRequest debe incluir direct_question_max_15_words (≤15 palabras, ≤200 chars, sin Markdown)."
+                        "cada ExpertRequest debe incluir direct_question (amable, ≤2 oraciones, ≤300 chars, sin Markdown)."
                     )
                     raw = self._generate_json(system, prompt + repair_suffix, image_paths)
                     if not raw:
