@@ -3,15 +3,53 @@
 from __future__ import annotations
 
 import copy
+import os
 from typing import Any
 
+from agents.schemas import coerce_llm_valuation_amount, format_valuation_band
 from database.client import generate_text_embedding, search_similar_historical_case
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
 from utils.expedient_workflow import apply_expedient_state_transition
 from utils.markdown_format import renumber_markdown_headers
 from utils.rfi_workflow import WORKFLOW_COMPLETED
 
-_DEFAULT_THRESHOLD = 0.95
+def _resolve_similarity_threshold(explicit: float | None) -> float:
+    if explicit is not None:
+        return float(explicit)
+    try:
+        return float(os.getenv("RAG_INTERCEPTOR_THRESHOLD", "0.95"))
+    except (TypeError, ValueError):
+        return 0.95
+
+
+def _market_banner_from_dict(market: dict | None) -> dict[str, Any]:
+    if not isinstance(market, dict) or not market:
+        return {}
+    cur = str(market.get("currency") or market.get("valuation_currency") or "EUR").strip()
+    low_c = coerce_llm_valuation_amount(
+        market.get("estimated_value_low")
+        if market.get("estimated_value_low") not in (None, "")
+        else market.get("valuation_low")
+    )
+    high_c = coerce_llm_valuation_amount(
+        market.get("estimated_value_high")
+        if market.get("estimated_value_high") not in (None, "")
+        else market.get("valuation_high")
+    )
+    if (low_c == "" or low_c is None) and (high_c == "" or high_c is None):
+        return {}
+    label = format_valuation_band(low_c, high_c, currency=cur)
+    out: dict[str, Any] = {"market_value_range": label}
+    try:
+        low_f = float(low_c) if isinstance(low_c, (int, float)) else float(str(low_c).replace(",", "."))
+        high_f = float(high_c) if isinstance(high_c, (int, float)) else float(str(high_c).replace(",", "."))
+        out["market_valuation_low"] = low_f
+        out["market_valuation_high"] = high_f
+        out["min_price"] = low_f
+        out["max_price"] = high_f
+    except (TypeError, ValueError):
+        pass
+    return out
 
 
 def compose_intercept_query_text(
@@ -40,7 +78,7 @@ def run_rag_bypass(
     *,
     object_description: str = "",
     exclude_case_id: str | None = None,
-    similarity_threshold: float = _DEFAULT_THRESHOLD,
+    similarity_threshold: float | None = None,
 ) -> dict[str, Any] | None:
     """
     a) Embedding del intake forense inicial.
@@ -58,9 +96,10 @@ def run_rag_bypass(
     vector = generate_text_embedding(query_text)
     if not vector:
         return None
+    threshold = _resolve_similarity_threshold(similarity_threshold)
     match = search_similar_historical_case(
         vector,
-        threshold=similarity_threshold,
+        threshold=threshold,
         exclude_case_id=exclude_case_id,
     )
     return match
@@ -142,18 +181,26 @@ def build_investigation_payload_from_rag_match(
     if pipeline_meta.get("global_audit_trail"):
         draft_extras["global_audit_trail"] = pipeline_meta["global_audit_trail"]
 
+    banner = _market_banner_from_dict(market if isinstance(market, dict) else None)
+    draft_extras.update(banner)
+
     pipeline_meta = apply_expedient_state_transition(pipeline_meta, dictamen)
-    draft_extras["workflow_state"] = pipeline_meta.get("workflow_state") or WORKFLOW_COMPLETED
+    pipeline_meta["status"] = "dictaminado"
+    pipeline_meta["workflow_state"] = WORKFLOW_COMPLETED
+    draft_extras["workflow_state"] = WORKFLOW_COMPLETED
+    draft_extras["suggested_status"] = "dictaminado"
 
     return {
         "dictamen_text": dictamen,
         "custom_title": expedient_title,
+        "status": "dictaminado",
         "forensic_report": forensic,
         "market_valuation_report": market or None,
         "logistics_arbitrage_report": logistics or None,
         "draft_extras": draft_extras,
-        "workflow_state": draft_extras["workflow_state"],
+        "workflow_state": WORKFLOW_COMPLETED,
         "suggested_status": "dictaminado",
+        **banner,
         "master_global_audit_trail": draft_extras.get("master_global_audit_trail"),
         "global_audit_trail": draft_extras.get("global_audit_trail"),
         "ai_connection_errors": [],

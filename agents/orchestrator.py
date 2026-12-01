@@ -220,6 +220,45 @@ def _council_log(step: str) -> None:
     print(f"[{stamp}] {step}", flush=True)
 
 
+def _merge_expedient_metadata(case_id: str, prior_case_extras: dict | None) -> dict:
+    """Fusiona extras en memoria con el dossier persistido en BD (si existe)."""
+    merged = dict(prior_case_extras or {})
+    cid = (case_id or "").strip()
+    if not cid:
+        return merged
+    try:
+        from database.client import get_case_expedient_metadata
+
+        stored = get_case_expedient_metadata(cid)
+        if stored:
+            return {**stored, **merged}
+    except Exception as exc:
+        print(f"[RAG INTERCEPTOR] Aviso al cargar expediente {cid}: {exc}", flush=True)
+    return merged
+
+
+def _rag_intercept_query_text(context_notes: str, object_description: str, expedient: dict) -> str:
+    parts: list[str] = []
+    for key in ("intake_notes", "context_notes", "object_description", "custom_title"):
+        chunk = str(expedient.get(key) or "").strip()
+        if chunk:
+            parts.append(chunk)
+    body = (context_notes or "").strip()
+    if body and body not in parts:
+        parts.append(body)
+    desc = (object_description or "").strip()
+    if desc and desc not in parts:
+        parts.append(desc)
+    return "\n".join(parts).strip()
+
+
+def _primary_evidence_path(image_paths: list | None) -> str:
+    for src in image_paths or []:
+        if src:
+            return str(src)
+    return ""
+
+
 def _record_ai_failure(ai_errors: list[str], phase: str, exc: Exception) -> None:
     msg = str(exc).strip() or phase
     ai_errors.append(msg)
@@ -618,6 +657,8 @@ class ExpertCouncilOrchestrator:
         prior_forensic_report: dict | None = None,
         prior_case_extras: dict | None = None,
     ) -> dict:
+        print("[TEST RAG] Orquestador iniciado", flush=True)
+
         agent = legacy_agent or self.legacy_agent
         if agent is None:
             return {
@@ -628,7 +669,38 @@ class ExpertCouncilOrchestrator:
                 "draft_extras": {},
             }
 
-        prior_extras = prior_case_extras or {}
+        prior_extras = _merge_expedient_metadata(case_id, prior_case_extras)
+
+        # RAG: antes de expert_requests, estados de workflow y llamadas a agentes.
+        if not prior_forensic_report:
+            try:
+                rag_match = run_rag_bypass(
+                    evidencia_texto=_rag_intercept_query_text(
+                        context_notes,
+                        object_description,
+                        prior_extras,
+                    ),
+                    evidencia_imagen_url=_primary_evidence_path(image_paths),
+                    object_description=(
+                        str(prior_extras.get("custom_title") or "").strip()
+                        or object_description
+                    ),
+                    exclude_case_id=(case_id or "").strip() or None,
+                )
+                if rag_match:
+                    print("[RAG INTERCEPTOR] 🟢 MATCH ENCONTRADO. Bypass activado.", flush=True)
+                    return build_investigation_payload_from_rag_match(
+                        rag_match,
+                        target_case_id=case_id,
+                        object_description=object_description,
+                    )
+                print("[RAG INTERCEPTOR] 🟡 Objeto inédito. Despertando enjambre...", flush=True)
+            except Exception as e:
+                print(
+                    f"[RAG INTERCEPTOR] 🔴 ERROR CRÍTICO: {e}. Fallback al enjambre.",
+                    flush=True,
+                )
+
         expert_entries = normalize_expert_evidence(prior_extras.get("expert_evidence"))
         expert_directive = build_expert_resolution_prompt_block(expert_entries)
         if expert_directive:
@@ -637,35 +709,6 @@ class ExpertCouncilOrchestrator:
                 supplemental_instructions = f"{expert_directive}\n\n{supplemental_instructions}"
             else:
                 supplemental_instructions = expert_directive
-
-        skip_rag_intercept = bool(prior_forensic_report) or bool(expert_directive.strip())
-        if not skip_rag_intercept:
-            print("[RAG INTERCEPTOR] Buscando coincidencias históricas...", flush=True)
-            primary_image = ""
-            for src in image_paths or []:
-                if src:
-                    primary_image = str(src)
-                    break
-            rag_match = run_rag_bypass(
-                evidencia_texto=context_notes,
-                evidencia_imagen_url=primary_image,
-                object_description=object_description,
-                exclude_case_id=(case_id or "").strip() or None,
-            )
-            if rag_match:
-                print(
-                    "[RAG INTERCEPTOR] MATCH ENCONTRADO (>95%). Bypass de IA activado.",
-                    flush=True,
-                )
-                return build_investigation_payload_from_rag_match(
-                    rag_match,
-                    target_case_id=case_id,
-                    object_description=object_description,
-                )
-            print(
-                "[RAG INTERCEPTOR] Objeto inédito. Despertando al Enjambre Multi-Agente...",
-                flush=True,
-            )
 
         paths = list(image_paths or [])
         for extra_path in expert_evidence_image_paths(expert_entries):
