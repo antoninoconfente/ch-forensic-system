@@ -3,7 +3,7 @@
 VISUAL_ANCHORING_DIRECTIVE = """
 ANCLAJE VISUAL — SOLO INFORME TÉCNICO (NO expert_requests):
 El anclaje visual aplica EXCLUSIVAMENTE a technical_summary, anomalies_detected y global_audit_trail.
-En expert_requests[].direct_question está PROHIBIDO redactar guías visuales, párrafos de auditoría,
+En expert_requests[].direct_question_max_15_words está PROHIBIDO redactar guías visuales, párrafos de auditoría,
 discrepancias ni justificaciones. Ahí solo cabe una pregunta corta (≤15 palabras).
 """
 
@@ -35,7 +35,7 @@ Las hipótesis de material (ej. zafiro vs cuarzo) se documentan en global_audit_
 FORENSIC_RFI_DIRECTIVE = """
 DIRECTIVA DE PETICIÓN DE DATOS (RFI):
 Si en Vía B faltan peso en báscula, medidas vitales en mm, foto macro imprescindible o la tipología es irreconocible, NO inventes los datos.
-Inyecta CADA duda como un ExpertRequest independiente en expert_requests (internal_reasoning + direct_question + request_type).
+Inyecta CADA duda como un ExpertRequest independiente en expert_requests (internal_reasoning + direct_question_max_15_words + request_type).
 Un ExpertRequest = una sola acción física. El workflow se pausa en AWAITING_EXPERT hasta respuesta en el canal reactivo.
 Si el dato ya consta en notas, expert_evidence o preguntas_resueltas, asúmelo y NO lo repitas en expert_requests.
 """
@@ -56,15 +56,15 @@ APRENDIZAJE CONTINUO: Si en la información recuperada del historial (RAG), en e
 DOUBLE_BRAIN_DIRECTIVE = """
 DOBLE CEREBRO — ExpertRequest (OBLIGATORIO EN JSON expert_requests):
 - Fase 1 — internal_reasoning: deduce técnicamente qué dato físico falta (gramaje, cota mm, tipología anatómica). Solo sistema; aquí sí explicas el porqué.
-- Fase 2 — direct_question: pregunta corta al humano (máx. 15 palabras). Sin Markdown, sin negritas, sin justificar discrepancias.
-REGLA DE ORO: Un ExpertRequest = UNA SOLA COSA. Nunca agrupes peso, medidas y fotos en el mismo direct_question.
+- Fase 2 — direct_question_max_15_words: pregunta corta al humano (máx. 15 palabras). Sin Markdown, sin negritas, sin justificar discrepancias.
+REGLA DE ORO: Un ExpertRequest = UNA SOLA COSA. Nunca agrupes peso, medidas y fotos en el mismo direct_question_max_15_words.
 request_type: "necesita_foto" | "necesita_medida" | "verificacion_visual" según la acción principal.
 Si no hay bloqueos físicos, devuelve expert_requests: [].
 """
 
 FORENSIC_JSON_ACTIONABLE_FIELDS = """
-expert_requests: lista de ExpertRequest (internal_reasoning, direct_question, request_type).
-direct_question: string ≤150 caracteres, sin Markdown; solo la pregunta pura.
+expert_requests: lista de ExpertRequest (internal_reasoning, direct_question_max_15_words, request_type).
+direct_question_max_15_words: string ≤15 palabras; solo la pregunta pura (sin Markdown).
 Cada elemento es petición atómica. Rellena expert_requests solo por cada dato empírico faltante (0, 1 o N ítems; sin relleno ni cupo de 3).
 item_type: string macro-taxonomía libre (sincronizar con jewelry_details.jewelry_typology).
 """
@@ -72,7 +72,7 @@ item_type: string macro-taxonomía libre (sincronizar con jewelry_details.jewelr
 GLOBAL_AUDIT_TRAIL_DIRECTIVE = """
 MODO AUDITOR (GLOBAL AUDIT TRAIL):
 - Tienes un registro oculto llamado global_audit_trail (lista de strings en el JSON ForensicReport). Es obligatorio documentar ahí CUALQUIER decisión técnica que tomes. Si un usuario te proporciona un dato nuevo (medida, peso, foto), registra en el Audit Trail exactamente cómo ese dato ha alterado tu certeza pericial, la tasación económica o el descarte de falsificaciones.
-- SEPARACIÓN DE PÚBLICO: Nunca menciones en direct_question de expert_requests cómo cambian precios o confianza. Eso solo en global_audit_trail.
+- SEPARACIÓN DE PÚBLICO: Nunca menciones en direct_question_max_15_words cómo cambian precios o confianza. Eso solo en global_audit_trail.
 - PREGUNTAS ACTIVAS: Si el usuario ya respondió (peso, medida), NO repitas en expert_requests. Usa el dato, audítalo, pide solo lo que falte.
 """
 
@@ -80,12 +80,12 @@ FORENSIC_JSON_RESOLVED_FIELDS = """
 preguntas_resueltas: lista de {pregunta_original, respuesta_usuario} con cada duda ya contestada.
 Cuando el usuario responda un ExpertRequest, retíralo de expert_requests y muévelo a preguntas_resueltas.
 No repitas en expert_requests peticiones ya en preguntas_resueltas.
-pregunta_original debe ser el mismo texto que direct_question.
+pregunta_original debe ser el mismo texto que direct_question_max_15_words.
 """
 
 RESOLVED_REQUESTS_DIRECTIVE = """
 HISTORIAL DE MESA DE AUDITORÍA (preguntas_resueltas):
-Cuando el usuario responda un ExpertRequest, retíralo de expert_requests y regístralo en preguntas_resueltas (pregunta_original = direct_question, respuesta_usuario).
+Cuando el usuario responda un ExpertRequest, retíralo de expert_requests y regístralo en preguntas_resueltas (pregunta_original = direct_question_max_15_words, respuesta_usuario).
 Preserva historial al regenerar JSON; no borres resoluciones previas.
 """
 

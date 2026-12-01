@@ -959,7 +959,9 @@ def commit_ficha_answers(
     for item in forensic_expert_requests_from_dict(stored.get("forensic_report") or {}):
         if not isinstance(item, dict):
             continue
-        prompt = str(item.get("user_prompt") or "").strip()
+        from agents.schemas import expert_request_direct_question
+
+        prompt = expert_request_direct_question(item)
         if not prompt:
             continue
         for ev in evidence_urls_for_request(item):

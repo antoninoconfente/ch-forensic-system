@@ -364,7 +364,12 @@ def render_reactive_expert_requests_panel(
         )
     else:
         for idx, rec in enumerate(pending_actionable):
-            user_prompt = str(rec.get("user_prompt", "") or "").strip()
+            user_prompt = str(
+                rec.get("direct_question_max_15_words")
+                or rec.get("direct_question")
+                or rec.get("user_prompt")
+                or ""
+            ).strip()
             request_type = str(
                 rec.get("request_type", "verificacion_visual") or "verificacion_visual"
             )

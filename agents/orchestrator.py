@@ -297,7 +297,7 @@ def _forensic_protocol_block(report: ForensicReport, rubric_version: int | None 
         base = base.rstrip() + "\n" + serial_ctx
     if report.expert_requests:
         user_lines = "\n".join(
-            f"  {i}. [{r.request_type}] {r.user_prompt}"
+            f"  {i}. [{r.request_type}] {r.direct_question_max_15_words}"
             for i, r in enumerate(report.expert_requests, 1)
         )
         base = (
@@ -433,7 +433,7 @@ def _append_forensic_dictamen(dictamen_text: str, report: ForensicReport) -> str
     if report.expert_requests:
         block += "\n**Peticiones al perito:**\n"
         block += "\n".join(
-            f"{i}. {r.user_prompt}" for i, r in enumerate(report.expert_requests, 1)
+            f"{i}. {r.direct_question_max_15_words}" for i, r in enumerate(report.expert_requests, 1)
         )
         block += "\n"
     block += _forensic_serial_dictamen_appendix(report)

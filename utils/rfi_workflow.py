@@ -82,7 +82,9 @@ def build_rfi_pause_dictamen(
         "**Peticiones pendientes:**",
     ]
     for index, item in enumerate(pending_requests or [], start=1):
-        prompt = str(item.get("user_prompt") or "").strip()
+        from agents.schemas import expert_request_direct_question
+
+        prompt = expert_request_direct_question(item)
         if prompt:
             lines.append(f"{index}. {prompt}")
     if len(lines) == 8:

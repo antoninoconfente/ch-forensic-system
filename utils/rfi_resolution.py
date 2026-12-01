@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from agents.schemas import forensic_expert_requests_from_dict
+from agents.schemas import expert_request_direct_question, forensic_expert_requests_from_dict
 from utils.parsers import _answer_text_present
 
 
@@ -47,7 +47,7 @@ def patch_expert_request_evidence(
     updated: list[dict] = []
     for item in forensic_expert_requests_from_dict(forensic):
         row = dict(item) if isinstance(item, dict) else {}
-        if str(row.get("user_prompt") or "").strip() == prompt_key:
+        if expert_request_direct_question(row) == prompt_key:
             urls = evidence_urls_for_request(row)
             if path not in urls:
                 urls.append(path)
@@ -120,7 +120,7 @@ def finalize_expert_requests_after_responses(
     remaining: list[dict] = []
     for item in forensic_expert_requests_from_dict(forensic):
         row = dict(item) if isinstance(item, dict) else {}
-        prompt = str(row.get("user_prompt") or "").strip()
+        prompt = expert_request_direct_question(row)
         if not prompt:
             continue
         if prompt in resolved_prompts:

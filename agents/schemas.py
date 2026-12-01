@@ -233,12 +233,11 @@ class ActionableRequest(BaseModel):
             "Fase 1: Razonamiento forense técnico. Invisible para el usuario final."
         ),
     )
-    direct_question: str = Field(
+    direct_question_max_15_words: str = Field(
         ...,
-        max_length=150,
         description=(
-            "PREGUNTA CORTA Y DIRECTA. Prohibido usar Markdown, negritas (**) o añadir justificaciones. "
-            "Solo la pregunta pura. Máximo 15 palabras. Ejemplo: '¿Cuál es el peso en gramos?'"
+            "Escribe SOLO la pregunta directa. NADA MÁS. Ejemplos válidos: '¿Cuánto pesa en gramos?', "
+            "'¿Cuál es el diámetro?'. Ejemplo INVÁLIDO: '**Evaluación**: El rubí necesita...'"
         ),
     )
     request_type: ActionableRequestType = Field(
@@ -257,11 +256,15 @@ class ActionableRequest(BaseModel):
     @classmethod
     def migrate_request_fields(cls, data):
         if isinstance(data, dict):
-            if not str(data.get("direct_question") or "").strip():
-                legacy = str(data.get("user_prompt") or "").strip()
+            if not str(data.get("direct_question_max_15_words") or "").strip():
+                legacy = (
+                    str(data.get("direct_question") or "").strip()
+                    or str(data.get("user_prompt") or "").strip()
+                )
                 if legacy:
-                    data["direct_question"] = legacy
+                    data["direct_question_max_15_words"] = legacy
             data.pop("user_prompt", None)
+            data.pop("direct_question", None)
             urls = data.get("evidence_urls")
             if not isinstance(urls, list):
                 legacy_ev = str(data.get("evidence_url") or "").strip()
@@ -271,19 +274,30 @@ class ActionableRequest(BaseModel):
             data.pop("evidence_url", None)
         return data
 
-    @field_validator("direct_question", mode="before")
+    @field_validator("direct_question_max_15_words", mode="before")
     @classmethod
-    def sanitize_direct_question(cls, value: object) -> str:
+    def normalize_direct_question(cls, value: object) -> str:
         text = str(value or "").strip()
         text = re.sub(r"\*+", "", text)
         text = re.sub(r"#+\s*", "", text)
         text = re.sub(r"^\s*[-•]\s+", "", text)
         text = re.sub(r"\s+", " ", text).strip()
-        if len(text) > 150:
-            text = text[:150].rstrip()
         if not text:
-            raise ValueError("ExpertRequest requiere direct_question no vacía")
+            raise ValueError("ExpertRequest requiere direct_question_max_15_words no vacía")
         return text
+
+    @field_validator("direct_question_max_15_words")
+    @classmethod
+    def check_direct_question_length(cls, v: str) -> str:
+        if len(v) > 200:
+            raise ValueError(
+                "TEXTO DEMASIADO LARGO. Escribe solo la pregunta corta sin justificaciones."
+            )
+        if len(v.split()) > 15:
+            raise ValueError(
+                "MÁXIMO 15 PALABRAS en direct_question_max_15_words. Sin justificaciones ni Markdown."
+            )
+        return v
 
     @field_validator("internal_reasoning")
     @classmethod
@@ -299,15 +313,20 @@ ExpertRequest = ActionableRequest
 
 
 def expert_request_direct_question(item: dict | ActionableRequest | None) -> str:
-    """Texto visible de la duda (direct_question canónico; user_prompt legado)."""
+    """Texto visible de la duda (direct_question_max_15_words canónico; legado)."""
     if item is None:
         return ""
     if isinstance(item, ActionableRequest):
-        return str(item.direct_question or "").strip()
+        return str(item.direct_question_max_15_words or "").strip()
     if isinstance(item, dict):
-        return str(item.get("direct_question") or item.get("user_prompt") or "").strip()
-    if hasattr(item, "direct_question"):
-        return str(getattr(item, "direct_question", "") or "").strip()
+        return str(
+            item.get("direct_question_max_15_words")
+            or item.get("direct_question")
+            or item.get("user_prompt")
+            or ""
+        ).strip()
+    if hasattr(item, "direct_question_max_15_words"):
+        return str(getattr(item, "direct_question_max_15_words", "") or "").strip()
     return ""
 
 
@@ -521,11 +540,15 @@ class ForensicReport(BaseModel):
                 if not isinstance(item, dict):
                     continue
                 row = dict(item)
-                if not str(row.get("direct_question") or "").strip():
-                    legacy_q = str(row.get("user_prompt") or "").strip()
+                if not str(row.get("direct_question_max_15_words") or "").strip():
+                    legacy_q = (
+                        str(row.get("direct_question") or "").strip()
+                        or str(row.get("user_prompt") or "").strip()
+                    )
                     if legacy_q:
-                        row["direct_question"] = legacy_q
+                        row["direct_question_max_15_words"] = legacy_q
                 row.pop("user_prompt", None)
+                row.pop("direct_question", None)
                 cleaned_reqs.append(row)
             data["expert_requests"] = cleaned_reqs
         else:

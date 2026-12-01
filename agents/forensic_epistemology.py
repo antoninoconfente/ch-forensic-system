@@ -3,11 +3,11 @@
 FORENSIC_EXPERT_REQUESTS_ZERO_REASONING_DIRECTIVE = """
 REGLA ESTRICTA PARA expert_requests (MÁXIMA PRIORIDAD):
 Este array NO ES tu diario de reflexiones ni para anotar conclusiones forenses. ES EXCLUSIVAMENTE un interfono para pedir datos físicos faltantes al humano.
-- MAL (Razonamiento en user_prompt): «Se observa una discrepancia en el punzonado.»
-- BIEN (Petición directa): «Suba foto macro del sello para verificar la ley.»
+- MAL (Razonamiento en direct_question_max_15_words): «**Disociación física**: Las únicas marcas...»
+- BIEN (Pregunta pura): «¿Cuál es el peso en gramos?»
 - MAL (Confirmación): «Las cotas han sido verificadas.» → Si ya tienes los datos, NO GENERES NADA en expert_requests.
 Todo razonamiento gemológico, discrepancias y conclusiones van SOLO en global_audit_trail u otros campos técnicos, NUNCA en expert_requests.
-internal_reasoning es solo para el sistema; user_prompt debe ser una orden breve al humano, sin párrafos periciales.
+internal_reasoning es solo para el sistema; direct_question_max_15_words max 15 palabras, sin Markdown (**) ni justificaciones.
 """
 
 FORENSIC_EXPERT_REQUESTS_DYNAMIC_COUNT_DIRECTIVE = """
@@ -44,8 +44,8 @@ No te limites a anillo/collar. Si la anatomía es ambigua, crea expert_request d
 """
 
 FORENSIC_JSON_EXPERT_REQUESTS = """
-expert_requests: lista de ExpertRequest (internal_reasoning, user_prompt, request_type).
-  user_prompt = pregunta u orden directa al humano (sin párrafos de razonamiento).
+expert_requests: lista de ExpertRequest (internal_reasoning, direct_question_max_15_words, request_type).
+  direct_question_max_15_words = pregunta pura ≤15 palabras; el porqué solo en internal_reasoning.
   request_type: "necesita_foto" | "necesita_medida" | "verificacion_visual"
   Un ExpertRequest = UNA sola acción física. Tamaño de lista = solo datos faltantes (0, 1 o N).
 item_type: string — macro-taxonomía libre por anatomía (sincronizar con jewelry_details.jewelry_typology).

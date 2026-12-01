@@ -565,7 +565,17 @@ def normalize_actionable_request(item) -> dict | None:
     else:
         return None
 
-    user_prompt = str(raw.get("user_prompt") or "").strip()
+    try:
+        from agents.schemas import expert_request_direct_question
+
+        user_prompt = expert_request_direct_question(raw)
+    except ImportError:
+        user_prompt = str(
+            raw.get("direct_question_max_15_words")
+            or raw.get("direct_question")
+            or raw.get("user_prompt")
+            or ""
+        ).strip()
     if not user_prompt:
         return None
 
@@ -579,6 +589,7 @@ def normalize_actionable_request(item) -> dict | None:
     except ImportError:
         ev_urls = []
     return {
+        "direct_question": user_prompt,
         "user_prompt": user_prompt,
         "request_type": request_type,
         "is_resolved": bool(raw.get("is_resolved")),
