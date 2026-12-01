@@ -233,10 +233,12 @@ class ActionableRequest(BaseModel):
             "Fase 1: Razonamiento forense técnico. Invisible para el usuario final."
         ),
     )
-    user_prompt: str = Field(
+    direct_question: str = Field(
+        ...,
+        max_length=150,
         description=(
-            "Fase 2: Una sola petición directa al humano (peso, mm, foto macro). Sin párrafos de "
-            "razonamiento ni confirmaciones forenses."
+            "PREGUNTA CORTA Y DIRECTA. Prohibido usar Markdown, negritas (**) o añadir justificaciones. "
+            "Solo la pregunta pura. Máximo 15 palabras. Ejemplo: '¿Cuál es el peso en gramos?'"
         ),
     )
     request_type: ActionableRequestType = Field(
@@ -253,28 +255,60 @@ class ActionableRequest(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def migrate_evidence_url_list(cls, data):
+    def migrate_request_fields(cls, data):
         if isinstance(data, dict):
+            if not str(data.get("direct_question") or "").strip():
+                legacy = str(data.get("user_prompt") or "").strip()
+                if legacy:
+                    data["direct_question"] = legacy
+            data.pop("user_prompt", None)
             urls = data.get("evidence_urls")
             if not isinstance(urls, list):
-                legacy = str(data.get("evidence_url") or "").strip()
-                data["evidence_urls"] = [legacy] if legacy else []
+                legacy_ev = str(data.get("evidence_url") or "").strip()
+                data["evidence_urls"] = [legacy_ev] if legacy_ev else []
             else:
                 data["evidence_urls"] = [str(u).strip() for u in urls if str(u or "").strip()]
             data.pop("evidence_url", None)
         return data
 
-    @field_validator("internal_reasoning", "user_prompt")
+    @field_validator("direct_question", mode="before")
     @classmethod
-    def strip_nonempty(cls, value: str) -> str:
+    def sanitize_direct_question(cls, value: object) -> str:
+        text = str(value or "").strip()
+        text = re.sub(r"\*+", "", text)
+        text = re.sub(r"#+\s*", "", text)
+        text = re.sub(r"^\s*[-•]\s+", "", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(text) > 150:
+            text = text[:150].rstrip()
+        if not text:
+            raise ValueError("ExpertRequest requiere direct_question no vacía")
+        return text
+
+    @field_validator("internal_reasoning")
+    @classmethod
+    def strip_nonempty_internal(cls, value: str) -> str:
         text = str(value or "").strip()
         if not text:
-            raise ValueError("ActionableRequest requiere texto no vacío")
+            raise ValueError("ActionableRequest requiere internal_reasoning no vacío")
         return text
 
 
 # Contrato canónico RFI: cada duda al perito es un ExpertRequest (misma forma que ActionableRequest).
 ExpertRequest = ActionableRequest
+
+
+def expert_request_direct_question(item: dict | ActionableRequest | None) -> str:
+    """Texto visible de la duda (direct_question canónico; user_prompt legado)."""
+    if item is None:
+        return ""
+    if isinstance(item, ActionableRequest):
+        return str(item.direct_question or "").strip()
+    if isinstance(item, dict):
+        return str(item.get("direct_question") or item.get("user_prompt") or "").strip()
+    if hasattr(item, "direct_question"):
+        return str(getattr(item, "direct_question", "") or "").strip()
+    return ""
 
 
 def forensic_expert_requests_from_dict(forensic: dict | None) -> list:
@@ -482,7 +516,18 @@ class ForensicReport(BaseModel):
         if raw_reqs is None:
             data["expert_requests"] = []
         elif isinstance(raw_reqs, list):
-            data["expert_requests"] = [item for item in raw_reqs if isinstance(item, dict)]
+            cleaned_reqs: list[dict] = []
+            for item in raw_reqs:
+                if not isinstance(item, dict):
+                    continue
+                row = dict(item)
+                if not str(row.get("direct_question") or "").strip():
+                    legacy_q = str(row.get("user_prompt") or "").strip()
+                    if legacy_q:
+                        row["direct_question"] = legacy_q
+                row.pop("user_prompt", None)
+                cleaned_reqs.append(row)
+            data["expert_requests"] = cleaned_reqs
         else:
             data["expert_requests"] = []
         data.pop("recomendaciones", None)
