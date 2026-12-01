@@ -62,6 +62,17 @@ request_type: "necesita_foto" | "necesita_medida" | "verificacion_visual" según
 Si no hay bloqueos físicos, devuelve expert_requests: [].
 """
 
+FORENSIC_SUGGESTED_TITLE_DIRECTIVE = """
+TÍTULO COMERCIAL (suggested_title) — OBLIGATORIO:
+Observa marca, material, tipología y rasgo distintivo. Redacta un título elegante y específico para la galería CH (máximo 6 palabras).
+Ejemplos: «Encendedor Dunhill Savory Plata», «Anillo Oro 18k Zafiro», «Broche Art Déco Platino».
+No uses genéricos como «Búsqueda temporal», «Pieza joyería» ni notas de intake del operador.
+"""
+
+FORENSIC_JSON_SUGGESTED_TITLE = """
+suggested_title: string obligatorio (máx. 6 palabras) — nombre comercial del objeto para el expediente archivado.
+"""
+
 FORENSIC_JSON_ACTIONABLE_FIELDS = """
 expert_requests: lista de ExpertRequest (internal_reasoning, direct_question, request_type).
 direct_question: string amable, contextualizado y conciso (≤2 oraciones, ≤300 chars; sin Markdown).

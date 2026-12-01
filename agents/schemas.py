@@ -439,6 +439,13 @@ class ForensicReport(BaseModel):
 
     taxonomy_key: str
     category_name: str
+    suggested_title: str = Field(
+        ...,
+        description=(
+            "Un título comercial corto y descriptivo para el objeto "
+            "(ej. 'Encendedor Dunhill Savory Plata', 'Anillo Oro 18k con Zafiro'). Máximo 6 palabras."
+        ),
+    )
     primary_materials: list[str] = Field(default_factory=list)
     purity_or_grade: str = ""
     estimated_weight_or_volume: str = ""
@@ -507,11 +514,34 @@ class ForensicReport(BaseModel):
     def normalize_taxonomy(cls, value: str) -> str:
         return normalize_snake_key(value)
 
+    @field_validator("suggested_title", mode="before")
+    @classmethod
+    def normalize_suggested_title(cls, value: object) -> str:
+        return str(value or "").strip()
+
+    @field_validator("suggested_title")
+    @classmethod
+    def clamp_suggested_title_words(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("ForensicReport requiere suggested_title no vacío")
+        words = text.split()
+        if len(words) > 6:
+            return " ".join(words[:6])
+        return text
+
     @model_validator(mode="before")
     @classmethod
     def coerce_serial_decoding(cls, data):
         if not isinstance(data, dict):
             return data
+        if not str(data.get("suggested_title") or "").strip():
+            seed = (
+                str(data.get("category_name") or "").strip()
+                or str(data.get("item_type") or "").strip()
+                or "Pieza identificada"
+            )
+            data["suggested_title"] = " ".join(seed.split()[:6])
         attrs = dict(data.get("key_attributes") or {})
         sd = data.get("serial_decoding")
         if isinstance(sd, dict):

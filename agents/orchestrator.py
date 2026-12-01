@@ -185,6 +185,20 @@ def merge_logistics_audit_trail(
     return report.model_copy(update={"global_audit_trail": prior_entries + new_entries})
 
 
+def _resolve_expedient_title(report: ForensicReport, *, fallback: str = "") -> str:
+    """Título canónico del expediente desde ForensicReport.suggested_title."""
+    title = str(report.suggested_title or "").strip()
+    if not title:
+        seed = (
+            str(report.category_name or "").strip()
+            or str(report.item_type or "").strip()
+            or str(fallback or "").strip()
+            or "Pieza identificada"
+        )
+        title = seed
+    return " ".join(title.split()[:6])
+
+
 def _forensic_report_dict(report: ForensicReport) -> dict:
     data = report.model_dump()
     if not data.get("parent_domain"):
@@ -705,6 +719,11 @@ class ExpertCouncilOrchestrator:
                 _record_ai_failure(ai_connection_errors, "Validación forense (Pydantic)", exc)
                 parsed_forensic = None
 
+        expedient_custom_title = ""
+        if parsed_forensic is not None:
+            expedient_custom_title = _resolve_expedient_title(parsed_forensic, fallback=object_description)
+            _council_log(f"[FORENSE] Título de expediente — {expedient_custom_title}")
+
         pending_rfi_requests: list[dict] = []
         if parsed_forensic is not None:
             probe_meta = {
@@ -728,6 +747,7 @@ class ExpertCouncilOrchestrator:
                 "forensic_report": forensic_dump,
                 "cad_blueprint": _merge_cad_seed(parsed_forensic),
                 "object_description_hint": parsed_forensic.category_name,
+                "custom_title": expedient_custom_title,
                 "successful_queries": successful_queries,
                 "expert_evidence": expert_entries,
                 "workflow_state": WORKFLOW_AWAITING_EXPERT,
@@ -750,6 +770,7 @@ class ExpertCouncilOrchestrator:
                 "market_valuation_report": None,
                 "logistics_arbitrage_report": None,
                 "draft_extras": draft_extras,
+                "custom_title": expedient_custom_title,
                 "workflow_state": WORKFLOW_AWAITING_EXPERT,
                 "suggested_status": "awaiting_expert",
                 "master_global_audit_trail": pipeline_meta.get("master_global_audit_trail"),
@@ -869,6 +890,7 @@ class ExpertCouncilOrchestrator:
                 "forensic_report": _forensic_report_dict(parsed_forensic),
                 "cad_blueprint": _merge_cad_seed(parsed_forensic),
                 "object_description_hint": parsed_forensic.category_name,
+                "custom_title": expedient_custom_title,
                 "successful_queries": successful_queries,
                 "expert_evidence": expert_entries,
             }
@@ -930,6 +952,7 @@ class ExpertCouncilOrchestrator:
             "market_valuation_report": market_dump,
             "logistics_arbitrage_report": logistics_dump,
             "draft_extras": draft_extras,
+            "custom_title": expedient_custom_title or draft_extras.get("custom_title"),
             "status": pipeline_meta.get("status"),
             "workflow_state": pipeline_meta.get("workflow_state"),
             "suggested_status": draft_extras.get("suggested_status"),

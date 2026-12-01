@@ -495,7 +495,11 @@ def _build_autosave_payload(
         "case_id": case_id,
         "status": "draft",
         "custom_brand": "CH Hunter",
-        "custom_title": _default_draft_title(),
+        "custom_title": (
+            str(investigation.get("custom_title") or "").strip()
+            or str(draft_extras.get("custom_title") or "").strip()
+            or _default_draft_title()
+        ),
         "object_description": obj_desc,
         "intake_notes": notes_val,
         "context_notes": market_context_notes,
@@ -899,6 +903,9 @@ def append_expert_evidence_and_recalculate(
         stored["forensic_report"] = investigation["forensic_report"]
     elif extras.get("forensic_report"):
         stored["forensic_report"] = extras["forensic_report"]
+    _title = str(investigation.get("custom_title") or extras.get("custom_title") or "").strip()
+    if _title:
+        stored["custom_title"] = _title
     if extras.get("market_valuation_report"):
         stored["market_valuation_report"] = extras["market_valuation_report"]
     if extras.get("logistics_arbitrage_report"):
@@ -1095,6 +1102,9 @@ def commit_ficha_answers(
         stored["forensic_report"] = investigation["forensic_report"]
     elif extras.get("forensic_report"):
         stored["forensic_report"] = extras["forensic_report"]
+    _title = str(investigation.get("custom_title") or extras.get("custom_title") or "").strip()
+    if _title:
+        stored["custom_title"] = _title
     if extras.get("market_valuation_report"):
         stored["market_valuation_report"] = extras["market_valuation_report"]
     if extras.get("logistics_arbitrage_report"):

@@ -27,6 +27,8 @@ from agents.forensic_epistemology import (
 from agents.forensic_prompts import (
     DOUBLE_BRAIN_DIRECTIVE,
     FORENSIC_JSON_ACTIONABLE_FIELDS,
+    FORENSIC_JSON_SUGGESTED_TITLE,
+    FORENSIC_SUGGESTED_TITLE_DIRECTIVE,
     FORENSIC_JSON_AUDIT_TRAIL_FIELDS,
     FORENSIC_CONTINUOUS_LEARNING_DIRECTIVE,
     FORENSIC_JSON_GEMSTONES_FIELDS,
@@ -410,6 +412,8 @@ class UniversalForensicAgent:
             "new_protocol_insights solo si descubres criterios técnicos nuevos transferibles a futuros casos.\n\n"
             f"{SERIAL_DECODING_DIRECTIVE}\n\n"
             f"{FORENSIC_JSON_SERIAL_FIELDS}\n\n"
+            f"{FORENSIC_SUGGESTED_TITLE_DIRECTIVE}\n\n"
+            f"{FORENSIC_JSON_SUGGESTED_TITLE}\n\n"
             f"{DOUBLE_BRAIN_DIRECTIVE}\n\n"
             f"{FORENSIC_JSON_ACTIONABLE_FIELDS}\n\n"
             f"{GLOBAL_AUDIT_TRAIL_DIRECTIVE}\n\n"
@@ -455,6 +459,9 @@ class UniversalForensicAgent:
                     report = report.model_copy(update={"taxonomy_key": taxonomy_key})
                 if not report.category_name:
                     report = report.model_copy(update={"category_name": category_name or display_name})
+                if not str(report.suggested_title or "").strip():
+                    seed = str(report.category_name or category_name or display_name or "Pieza").strip()
+                    report = report.model_copy(update={"suggested_title": " ".join(seed.split()[:6])})
                 return report
             except json.JSONDecodeError as exc:
                 _forensic_log(f"[FORENSE B] JSON informe inválido: {exc}")
@@ -465,7 +472,8 @@ class UniversalForensicAgent:
                         f"\n\n=== CORRECCIÓN OBLIGATORIA (validación esquema) ===\n{exc}\n"
                         "Si has_factory_serial=true, serial_decoding debe incluir los cuatro campos "
                         "y serial_authenticity_impact debe contener valida, contradice o indeterminado. "
-                        "cada ExpertRequest debe incluir direct_question (amable, ≤2 oraciones, ≤300 chars, sin Markdown)."
+                        "cada ExpertRequest debe incluir direct_question (amable, ≤2 oraciones, ≤300 chars, sin Markdown). "
+                        "Incluye suggested_title (máx. 6 palabras, título comercial descriptivo)."
                     )
                     raw = self._generate_json(system, prompt + repair_suffix, image_paths)
                     if not raw:

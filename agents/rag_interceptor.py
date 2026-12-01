@@ -78,6 +78,13 @@ def build_investigation_payload_from_rag_match(
     forensic = copy.deepcopy(match.get("forensic_report") or {})
     if isinstance(forensic, dict):
         forensic["expert_requests"] = []
+    expedient_title = ""
+    if isinstance(forensic, dict):
+        expedient_title = str(forensic.get("suggested_title") or "").strip()
+    if not expedient_title:
+        meta_title = str((match.get("expedient_metadata") or {}).get("custom_title") or "").strip()
+        expedient_title = meta_title or str(object_description or "").strip()
+    expedient_title = " ".join(expedient_title.split()[:6]) if expedient_title else ""
     market = copy.deepcopy(match.get("market_valuation_report") or {})
     logistics = copy.deepcopy(match.get("logistics_arbitrage_report") or {})
     dictamen = (match.get("dictamen_text") or "").strip()
@@ -100,6 +107,7 @@ def build_investigation_payload_from_rag_match(
 
     draft_extras: dict[str, Any] = {
         "domain_taxonomy": taxonomy,
+        "custom_title": expedient_title,
         "forensic_report": forensic,
         "market_valuation_report": market,
         "logistics_arbitrage_report": logistics,
@@ -139,6 +147,7 @@ def build_investigation_payload_from_rag_match(
 
     return {
         "dictamen_text": dictamen,
+        "custom_title": expedient_title,
         "forensic_report": forensic,
         "market_valuation_report": market or None,
         "logistics_arbitrage_report": logistics or None,
