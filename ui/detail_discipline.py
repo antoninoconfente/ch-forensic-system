@@ -42,7 +42,13 @@ from ui.blueprints import (
 )
 from ui.theme import editorial_button
 from agents.schemas import expert_request_direct_question, format_valuation_band
-from utils.nicegui_lifecycle import safe_ui_classes, safe_ui_set_text
+from utils.nicegui_lifecycle import (
+    begin_ongoing_notify,
+    dismiss_ongoing_notify,
+    safe_button_disabled,
+    safe_ui_classes,
+    safe_ui_set_text,
+)
 from utils.rfi_resolution import evidence_urls_for_request
 from utils.discipline import (
     forensic_dimensions_dict,
@@ -295,6 +301,8 @@ def render_expert_evidence_proactive_panel(
             )
             return
 
+        attach_btn: object | None = None
+
         async def _submit() -> None:
             text = (note_area.value or "").strip()
             if not text:
@@ -308,7 +316,10 @@ def render_expert_evidence_proactive_panel(
                 upload_widget.reset()
             except Exception:
                 pass
-            ui.notify("Recalculando…", type="info")
+            carga_ui = begin_ongoing_notify(
+                "🧠 Analizando nueva evidencia y recalculando expediente...",
+            )
+            safe_button_disabled(attach_btn, disabled=True)
             status.text = "⏳ ANEXANDO PRUEBA Y RECALCULANDO EXPEDIENTE…"
             safe_ui_classes(status, remove="hidden")
             try:
@@ -316,14 +327,19 @@ def render_expert_evidence_proactive_panel(
                 if hasattr(result, "__await__"):
                     result = await result
             except Exception as exc:
-                safe_ui_classes(status, add="hidden")
                 ui.notify(f"Error en recálculo: {exc}", type="negative")
-                return
-            if str(result or "").startswith("[ERR") or str(result or "").startswith("Error"):
+            else:
+                if str(result or "").startswith("[ERR") or str(result or "").startswith("Error"):
+                    ui.notify(str(result), type="negative")
+            finally:
+                dismiss_ongoing_notify(carga_ui)
+                safe_button_disabled(attach_btn, disabled=False)
                 safe_ui_classes(status, add="hidden")
-                ui.notify(str(result), type="negative")
 
-        editorial_button("Anexar Evidencia y Recalcular", on_click=_submit).classes("w-full mt-2")
+        attach_btn = editorial_button(
+            "Anexar Evidencia y Recalcular",
+            on_click=_submit,
+        ).classes("w-full mt-2")
 
 
 def _roman_label(idx: int) -> str:
@@ -488,7 +504,16 @@ def render_reactive_expert_requests_panel(
 
     mesa_status = ui.label("").classes("micro-coord text-[#8c6d28] hidden")
 
+    master_btn = ui.button(
+        "Actualizar Expediente y Recalcular",
+        on_click=None,
+    ).props("color=primary").classes("w-full mt-4")
+
     async def _master_submit() -> None:
+        carga_ui = begin_ongoing_notify(
+            "🧠 Analizando respuestas del Laboratorio y recalculando expediente...",
+        )
+        safe_button_disabled(master_btn, disabled=True)
         mesa_status.text = "⏳ ACTUALIZANDO EXPEDIENTE Y RECALCULANDO…"
         safe_ui_classes(mesa_status, remove="hidden")
         answers_by_prompt = {
@@ -498,20 +523,16 @@ def render_reactive_expert_requests_panel(
             result = on_respond_recalculate(answers_by_prompt, mesa_files_mem)
             if hasattr(result, "__await__"):
                 result = await result
+            if str(result or "").startswith("[ERR") or str(result or "").startswith("Error"):
+                ui.notify(str(result), type="negative")
         except Exception as exc:
-            safe_ui_classes(mesa_status, add="hidden")
             ui.notify(f"Error al responder RFI: {exc}", type="negative")
-            return
-        if str(result or "").startswith("[ERR") or str(result or "").startswith("Error"):
+        finally:
+            dismiss_ongoing_notify(carga_ui)
+            safe_button_disabled(master_btn, disabled=False)
             safe_ui_classes(mesa_status, add="hidden")
-            ui.notify(str(result), type="negative")
-            return
-        safe_ui_classes(mesa_status, add="hidden")
 
-    ui.button(
-        "Actualizar Expediente y Recalcular",
-        on_click=_master_submit,
-    ).props("color=primary").classes("w-full mt-4")
+    master_btn.on("click", _master_submit)
 
 
 def render_public_ficha_spec_table(rows: list[tuple[str, str]]) -> None:

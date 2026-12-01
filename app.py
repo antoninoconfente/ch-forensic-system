@@ -119,7 +119,10 @@ from utils.rfi_workflow import (
 )
 from utils.user_notify import notify_ai_error, notify_ai_errors
 from utils.nicegui_lifecycle import (
+    begin_ongoing_notify,
+    dismiss_ongoing_notify,
     is_ui_alive,
+    safe_button_disabled,
     safe_dialog_close,
     safe_ui_classes,
     safe_ui_notify,
@@ -2107,21 +2110,27 @@ def index_page():
                     render_physical_metrology_block(discipline_ctx)
 
                     async def _expert_evidence_recalc(text_note: str, uploaded_files):
-                        updated = await run.io_bound(
-                            append_expert_evidence_and_recalculate,
-                            case_id,
-                            case_metadata,
-                            text_note,
-                            uploaded_files,
-                        )
-                        if updated and not str(updated).startswith("[ERR"):
-                            state["last_dictamen"] = updated
-                            ui.notify(
-                                "Prueba anexada y tasación recalculada con escenario confirmado",
-                                type="positive",
+                        state["detail_rfi_processing"] = True
+                        refresh_ui()
+                        updated = ""
+                        try:
+                            updated = await run.io_bound(
+                                append_expert_evidence_and_recalculate,
+                                case_id,
+                                case_metadata,
+                                text_note,
+                                uploaded_files,
                             )
+                            if updated and not str(updated).startswith("[ERR"):
+                                state["last_dictamen"] = updated
+                                safe_ui_notify(
+                                    "Prueba anexada y tasación recalculada con escenario confirmado",
+                                    type="positive",
+                                )
+                            return updated
+                        finally:
+                            state["detail_rfi_processing"] = False
                             refresh_ui()
-                        return updated
 
                     render_expert_evidence_proactive_panel(
                         expert_evidence=case_metadata.get("expert_evidence") or [],
@@ -2178,30 +2187,29 @@ def index_page():
                                     historia_answers,
                                     historia_files,
                                 )
+                                if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
+                                    return updated
+                                state["last_dictamen"] = updated
+                                stored = get_case_view_model(case_id) or {}
+                                stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
+                                stored = apply_expedient_state_transition(stored, updated)
+                                if case_id in _DRAFT_CASES:
+                                    _DRAFT_CASES[case_id] = stored
+                                elif get_case(case_id):
+                                    _finalize_cloud_case(
+                                        case_id,
+                                        stored,
+                                        updated,
+                                        list(stored.get("evidence_urls") or evidence_paths),
+                                    )
+                                safe_ui_notify(
+                                    "Respuestas enviadas y tasación recalculada",
+                                    type="positive",
+                                )
+                                return updated
                             finally:
                                 state["detail_rfi_processing"] = False
-                            if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
                                 refresh_ui()
-                                return updated
-                            state["last_dictamen"] = updated
-                            stored = get_case_view_model(case_id) or {}
-                            stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
-                            stored = apply_expedient_state_transition(stored, updated)
-                            if case_id in _DRAFT_CASES:
-                                _DRAFT_CASES[case_id] = stored
-                            elif get_case(case_id):
-                                _finalize_cloud_case(
-                                    case_id,
-                                    stored,
-                                    updated,
-                                    list(stored.get("evidence_urls") or evidence_paths),
-                                )
-                            safe_ui_notify(
-                                "Respuestas enviadas y tasación recalculada",
-                                type="positive",
-                            )
-                            refresh_ui()
-                            return updated
 
                         render_reactive_expert_requests_panel(
                             pending_actionable=pending_actionable,
@@ -2219,9 +2227,18 @@ def index_page():
                             and not pending_actionable
                             and historia_widgets
                         ):
+                            hist_recalc_btn = ui.button(
+                                "Actualizar historial y Recalcular",
+                                on_click=None,
+                            ).props("color=primary").classes("w-full mt-4")
+
                             async def _submit_historia_only() -> None:
                                 from utils.expedient_workflow import apply_expedient_state_transition
 
+                                carga_ui = begin_ongoing_notify(
+                                    "🧠 Analizando nueva evidencia y recalculando expediente...",
+                                )
+                                safe_button_disabled(hist_recalc_btn, disabled=True)
                                 state["detail_rfi_processing"] = True
                                 refresh_ui()
                                 try:
@@ -2239,35 +2256,33 @@ def index_page():
                                         historia_answers,
                                         historia_files,
                                     )
-                                finally:
-                                    state["detail_rfi_processing"] = False
-                                if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
-                                    safe_ui_notify(str(updated), type="negative")
-                                    refresh_ui()
-                                    return
-                                state["last_dictamen"] = updated
-                                stored = get_case_view_model(case_id) or {}
-                                stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
-                                stored = apply_expedient_state_transition(stored, updated)
-                                if case_id in _DRAFT_CASES:
-                                    _DRAFT_CASES[case_id] = stored
-                                elif get_case(case_id):
-                                    _finalize_cloud_case(
-                                        case_id,
-                                        stored,
-                                        updated,
-                                        list(stored.get("evidence_urls") or evidence_paths),
+                                    if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
+                                        safe_ui_notify(str(updated), type="negative")
+                                        return
+                                    state["last_dictamen"] = updated
+                                    stored = get_case_view_model(case_id) or {}
+                                    stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
+                                    stored = apply_expedient_state_transition(stored, updated)
+                                    if case_id in _DRAFT_CASES:
+                                        _DRAFT_CASES[case_id] = stored
+                                    elif get_case(case_id):
+                                        _finalize_cloud_case(
+                                            case_id,
+                                            stored,
+                                            updated,
+                                            list(stored.get("evidence_urls") or evidence_paths),
+                                        )
+                                    safe_ui_notify(
+                                        "Historial actualizado y peritaje recalculado",
+                                        type="positive",
                                     )
-                                safe_ui_notify(
-                                    "Historial actualizado y peritaje recalculado",
-                                    type="positive",
-                                )
-                                refresh_ui()
+                                finally:
+                                    dismiss_ongoing_notify(carga_ui)
+                                    safe_button_disabled(hist_recalc_btn, disabled=False)
+                                    state["detail_rfi_processing"] = False
+                                    refresh_ui()
 
-                            ui.button(
-                                "Actualizar historial y Recalcular",
-                                on_click=_submit_historia_only,
-                            ).props("color=primary").classes("w-full mt-4")
+                            hist_recalc_btn.on("click", _submit_historia_only)
                         elif (pending_actionable or has_historial) and not can_save_expedient():
                             ui.html(
                                 "<p class='micro-coord text-[#625E57] m-0'>"
@@ -2362,62 +2377,85 @@ def index_page():
                     ui.html("<span class='micro-coord'>VALORACIÓN ECONOMÉTRICA, HIPÓTESIS DE PIEDRAS Y BUYER SEARCH</span>")
 
                     async def refresh_appraisal():
+                        carga_ui = begin_ongoing_notify(
+                            "🧠 Analizando nueva evidencia y recalculando expediente...",
+                        )
+                        safe_button_disabled(mkt_recalc_btn, disabled=True)
+                        state["detail_rfi_processing"] = True
                         mkt_status.text = "⏳ ACTUALIZANDO TASACIÓN Y BUYER SEARCH EN SEGUNDO PLANO..."
-                        mkt_status.classes(remove="hidden")
-                        notes_with_rigor = (
-                            ficha.get("context_notes") or ficha.get("intake_notes") or real_title
-                        ) + "\n\n" + JEWELRY_RIGOR_INSTRUCTIONS
-                        allow_net = case_id not in _DRAFT_CASES
-                        scratch, _ = _scratch_case_folder(
-                            case_id,
-                            dictamen_text,
-                            evidence_paths,
-                            allow_network=allow_net,
-                        )
-                        payload = dict(get_case_view_model(case_id) or case_metadata or {})
-                        result = await run.io_bound(
-                            expert_council.recalculate_market_and_buyers,
-                            case_id=case_id,
-                            metadata=payload,
-                            object_description=real_title,
-                            context_notes=notes_with_rigor,
-                            dictamen_text=dictamen_text,
-                            case_folder=scratch,
-                            legacy_agent=agent,
-                        )
-                        notify_ai_errors(result.get("ai_connection_errors"))
-                        updated = result.get("dictamen_text") or ""
-                        if updated and not str(updated).startswith("[ERR") and not str(updated).startswith("Error"):
-                            stored = dict(get_case_view_model(case_id) or payload)
-                            stored["dictamen_text"] = updated
-                            if result.get("market_valuation_report"):
-                                stored["market_valuation_report"] = result["market_valuation_report"]
-                            if result.get("master_global_audit_trail"):
-                                stored["master_global_audit_trail"] = result["master_global_audit_trail"]
-                            if result.get("global_audit_trail"):
-                                stored["global_audit_trail"] = result["global_audit_trail"]
-                            propagate_audit_trail_to_root(stored)
-                            sync_master_global_audit_trail(stored)
-                            if result.get("successful_queries"):
-                                stored["successful_queries"] = result["successful_queries"]
-                            if case_id in _DRAFT_CASES:
-                                _DRAFT_CASES[case_id] = stored
-                            else:
-                                await run.io_bound(
-                                    _finalize_cloud_case,
-                                    case_id,
-                                    stored,
-                                    updated,
-                                    evidence_paths,
-                                )
-                            state["last_dictamen"] = updated
-                            ui.notify("¡Tasación y estrategia de mercado actualizadas!", type="positive")
-                        else:
-                            notify_ai_error(str(updated or "No se pudo actualizar la tasación."))
+                        safe_ui_classes(mkt_status, remove="hidden")
                         refresh_ui()
+                        try:
+                            notes_with_rigor = (
+                                ficha.get("context_notes") or ficha.get("intake_notes") or real_title
+                            ) + "\n\n" + JEWELRY_RIGOR_INSTRUCTIONS
+                            allow_net = case_id not in _DRAFT_CASES
+                            scratch, _ = _scratch_case_folder(
+                                case_id,
+                                dictamen_text,
+                                evidence_paths,
+                                allow_network=allow_net,
+                            )
+                            payload = dict(get_case_view_model(case_id) or case_metadata or {})
+                            result = await run.io_bound(
+                                expert_council.recalculate_market_and_buyers,
+                                case_id=case_id,
+                                metadata=payload,
+                                object_description=real_title,
+                                context_notes=notes_with_rigor,
+                                dictamen_text=dictamen_text,
+                                case_folder=scratch,
+                                legacy_agent=agent,
+                            )
+                            notify_ai_errors(result.get("ai_connection_errors"))
+                            updated = result.get("dictamen_text") or ""
+                            if updated and not str(updated).startswith("[ERR") and not str(updated).startswith("Error"):
+                                stored = dict(get_case_view_model(case_id) or payload)
+                                stored["dictamen_text"] = updated
+                                if result.get("market_valuation_report"):
+                                    stored["market_valuation_report"] = result["market_valuation_report"]
+                                if result.get("master_global_audit_trail"):
+                                    stored["master_global_audit_trail"] = result["master_global_audit_trail"]
+                                if result.get("global_audit_trail"):
+                                    stored["global_audit_trail"] = result["global_audit_trail"]
+                                propagate_audit_trail_to_root(stored)
+                                sync_master_global_audit_trail(stored)
+                                if result.get("successful_queries"):
+                                    stored["successful_queries"] = result["successful_queries"]
+                                if case_id in _DRAFT_CASES:
+                                    _DRAFT_CASES[case_id] = stored
+                                else:
+                                    await run.io_bound(
+                                        _finalize_cloud_case,
+                                        case_id,
+                                        stored,
+                                        updated,
+                                        evidence_paths,
+                                    )
+                                state["last_dictamen"] = updated
+                                safe_ui_notify(
+                                    "¡Tasación y estrategia de mercado actualizadas!",
+                                    type="positive",
+                                )
+                            else:
+                                notify_ai_error(str(updated or "No se pudo actualizar la tasación."))
+                        finally:
+                            dismiss_ongoing_notify(carga_ui)
+                            safe_button_disabled(mkt_recalc_btn, disabled=False)
+                            state["detail_rfi_processing"] = False
+                            safe_ui_classes(mkt_status, add="hidden")
+                            refresh_ui()
 
                     if can_save_expedient():
-                        editorial_button("RECALCULAR TASACIÓN Y BUYERS", on_click=refresh_appraisal)
+
+                        def _mkt_recalc_placeholder() -> None:
+                            pass
+
+                        mkt_recalc_btn = editorial_button(
+                            "RECALCULAR TASACIÓN Y BUYERS",
+                            on_click=_mkt_recalc_placeholder,
+                        )
+                        mkt_recalc_btn.on("click", refresh_appraisal)
 
                 render_detected_gemstones_block(discipline_ctx)
                 ui.markdown(categorized["mercado"]).classes("editorial-reader w-full")
