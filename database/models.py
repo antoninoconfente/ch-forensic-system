@@ -110,6 +110,8 @@ class GemologyData(Base):
 
 
 class CaseEmbedding(Base):
+    """Memoria semántica por expediente (pgvector, 768d — gemini-embedding-001)."""
+
     __tablename__ = "case_embeddings"
 
     case_id: Mapped[str] = mapped_column(

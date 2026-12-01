@@ -105,6 +105,16 @@ def init_db() -> None:
             WHERE parent_domain IS NULL OR parent_domain = ''
             """
         ))
+        try:
+            connection.execute(text(
+                """
+                CREATE INDEX IF NOT EXISTS ix_case_embeddings_hnsw
+                ON case_embeddings
+                USING hnsw (embedding vector_cosine_ops)
+                """
+            ))
+        except Exception:
+            pass
 
 
 def _session():
@@ -398,6 +408,55 @@ def get_case(case_id: str) -> Case | None:
         return case
     finally:
         session.close()
+
+
+def _expedient_metadata_from_case(case: Case | None) -> dict:
+    """Metadatos completos del dossier (forense, mercado, logística) desde SQL."""
+    if case is None:
+        return {}
+    records = sorted(case.gemology_records or [], key=lambda row: row.id or 0)
+    evidences = sorted(case.evidences or [], key=lambda row: (not row.is_main, row.id or 0))
+    raw = dict(records[0].raw_json or {}) if records else {}
+    dossier = raw.pop("_dossier", {}) or {}
+    if not isinstance(dossier, dict):
+        dossier = {}
+    main = next((row for row in evidences if row.is_main), None)
+    image = main or (evidences[0] if evidences else None)
+    created = case.created_at.timestamp() if case.created_at else 0
+    return {
+        "case_id": case.id,
+        "status": case.status or "active",
+        "custom_brand": case.custom_brand,
+        "custom_title": case.custom_title,
+        "object_description": case.object_description or "",
+        "intake_notes": case.intake_notes or "",
+        "context_notes": case.context_notes or "",
+        "dictamen_text": case.dictamen_text or "",
+        "image_path": image.storage_path if image else "",
+        "evidence_urls": [row.storage_path for row in evidences if row.storage_path],
+        "gemology_data": raw,
+        "cad_blueprint": dossier.get("cad_blueprint") or {},
+        "question_answers": dossier.get("question_answers") or {},
+        "resolved_questions": dossier.get("resolved_questions") or [],
+        "logistics_intelligence": dossier.get("logistics_intelligence") or {},
+        "successful_queries": dossier.get("successful_queries") or [],
+        "timestamp": dossier.get("timestamp") or created,
+        "domain_taxonomy": dossier.get("domain_taxonomy") or "",
+        "forensic_report": dossier.get("forensic_report") or {},
+        "market_valuation_report": dossier.get("market_valuation_report") or {},
+        "logistics_arbitrage_report": dossier.get("logistics_arbitrage_report") or {},
+        "master_global_audit_trail": dossier.get("master_global_audit_trail") or [],
+        "global_audit_trail": dossier.get("global_audit_trail") or [],
+        "manual_jewelry_mode": dossier.get("manual_jewelry_mode"),
+        "expert_evidence": dossier.get("expert_evidence") or [],
+    }
+
+
+def get_case_expedient_metadata(case_id: str) -> dict:
+    cid = (case_id or "").strip()
+    if not cid:
+        return {}
+    return _expedient_metadata_from_case(get_case(cid))
 
 
 def list_cases() -> list[Case]:
@@ -871,6 +930,64 @@ def upsert_case_embedding(case_id: str, taxonomy_key: str, summary_text: str) ->
         session.commit()
     print(f"[RAG] Expediente {cid} indexado en case_embeddings.", flush=True)
     return True
+
+
+def search_similar_historical_case(
+    query_embedding: list[float],
+    threshold: float = 0.95,
+    *,
+    exclude_case_id: str | None = None,
+) -> dict | None:
+    """Expediente histórico más cercano si la similitud coseno supera el umbral (768d)."""
+    if len(query_embedding) != _EMBEDDING_DIM:
+        return None
+    q_literal = _vector_literal(query_embedding)
+    exclude = (exclude_case_id or "").strip() or None
+    sql = text(
+        """
+        SELECT
+            ce.case_id,
+            ce.taxonomy_key,
+            ce.summary_text,
+            1 - (ce.embedding <=> CAST(:query_vec AS vector)) AS similarity
+        FROM case_embeddings ce
+        WHERE (:exclude_id IS NULL OR ce.case_id <> :exclude_id)
+        ORDER BY ce.embedding <=> CAST(:query_vec AS vector)
+        LIMIT 1
+        """
+    )
+    try:
+        with SessionLocal() as session:
+            row = session.execute(
+                sql,
+                {"query_vec": q_literal, "exclude_id": exclude},
+            ).mappings().first()
+        if not row:
+            return None
+        similarity = float(row.get("similarity") or 0.0)
+        if similarity < float(threshold):
+            return None
+        source_id = str(row.get("case_id") or "").strip()
+        if not source_id:
+            return None
+        meta = get_case_expedient_metadata(source_id)
+        forensic = meta.get("forensic_report") or {}
+        if not isinstance(forensic, dict) or not forensic:
+            return None
+        return {
+            "case_id": source_id,
+            "taxonomy_key": row.get("taxonomy_key"),
+            "summary_text": row.get("summary_text") or "",
+            "similarity": similarity,
+            "expedient_metadata": meta,
+            "forensic_report": forensic,
+            "market_valuation_report": meta.get("market_valuation_report") or {},
+            "logistics_arbitrage_report": meta.get("logistics_arbitrage_report") or {},
+            "dictamen_text": meta.get("dictamen_text") or "",
+        }
+    except Exception as exc:
+        print(f"[RAG] search_similar_historical_case falló: {exc}", flush=True)
+        return None
 
 
 def search_similar_cases(

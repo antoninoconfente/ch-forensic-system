@@ -22,6 +22,7 @@ from agents.schemas import (
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
 from utils.expedient_workflow import apply_expedient_state_transition
 from utils.parsers import pending_actionable_requests
+from agents.rag_interceptor import build_investigation_payload_from_rag_match, run_rag_bypass
 from utils.rfi_workflow import (
     WORKFLOW_AWAITING_EXPERT,
     apply_rfi_pause_to_metadata,
@@ -544,6 +545,35 @@ class ExpertCouncilOrchestrator:
                 supplemental_instructions = f"{expert_directive}\n\n{supplemental_instructions}"
             else:
                 supplemental_instructions = expert_directive
+
+        skip_rag_intercept = bool(prior_forensic_report) or bool(expert_directive.strip())
+        if not skip_rag_intercept:
+            print("[RAG INTERCEPTOR] Buscando coincidencias históricas...", flush=True)
+            primary_image = ""
+            for src in image_paths or []:
+                if src:
+                    primary_image = str(src)
+                    break
+            rag_match = run_rag_bypass(
+                evidencia_texto=context_notes,
+                evidencia_imagen_url=primary_image,
+                object_description=object_description,
+                exclude_case_id=(case_id or "").strip() or None,
+            )
+            if rag_match:
+                print(
+                    "[RAG INTERCEPTOR] MATCH ENCONTRADO (>95%). Bypass de IA activado.",
+                    flush=True,
+                )
+                return build_investigation_payload_from_rag_match(
+                    rag_match,
+                    target_case_id=case_id,
+                    object_description=object_description,
+                )
+            print(
+                "[RAG INTERCEPTOR] Objeto inédito. Despertando al Enjambre Multi-Agente...",
+                flush=True,
+            )
 
         paths = list(image_paths or [])
         for extra_path in expert_evidence_image_paths(expert_entries):
