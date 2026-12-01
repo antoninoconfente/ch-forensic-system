@@ -21,9 +21,9 @@ def _resolve_similarity_threshold(explicit: float | None) -> float:
     if explicit is not None:
         return float(explicit)
     try:
-        return float(os.getenv("RAG_INTERCEPTOR_THRESHOLD", "0.95"))
+        return float(os.getenv("RAG_INTERCEPTOR_THRESHOLD", "0.86"))
     except (TypeError, ValueError):
-        return 0.95
+        return 0.86
 
 
 def _market_banner_from_dict(market: dict | None) -> dict[str, Any]:
@@ -74,6 +74,7 @@ def compose_intercept_query_text(
         context_notes=combined_context,
         custom_title=str(meta.get("custom_title") or ""),
         image_ref=evidencia_imagen_url or "",
+        expedient_meta=meta,
     )
 
 
@@ -99,10 +100,10 @@ def run_rag_bypass(
         object_description=object_description,
         expedient_meta=expedient_meta,
     )
-    if len(query_text.strip()) < 12:
+    if len(query_text.strip()) < 10:
         print(
             f"[RAG] top_score=None candidate=None threshold={threshold:.4f} "
-            f"motivo=query_intake_demasiado_corta ({len(query_text.strip())} chars)",
+            f"motivo=query_intake_demasiado_corta ({len(query_text.strip())} chars, min 10)",
             flush=True,
         )
         return None
@@ -152,9 +153,13 @@ def build_investigation_payload_from_rag_match(
     expedient_title = " ".join(expedient_title.split()[:6]) if expedient_title else ""
     market = copy.deepcopy(match.get("market_valuation_report") or {})
     logistics = copy.deepcopy(match.get("logistics_arbitrage_report") or {})
-    dictamen = (match.get("dictamen_text") or "").strip()
-    if not dictamen or dictamen.startswith("[ERR"):
-        raise ValueError("Dictamen histórico ausente o inválido para bypass RAG")
+    meta_src = dict(match.get("expedient_metadata") or {})
+    dictamen = (match.get("dictamen_text") or meta_src.get("dictamen_text") or "").strip()
+    from database.client import historical_match_is_usable
+
+    usable, reason = historical_match_is_usable(meta_src, forensic if isinstance(forensic, dict) else None)
+    if not dictamen or dictamen.startswith("[ERR") or not usable:
+        raise ValueError(f"Bypass RAG rechazado: {reason or 'dictamen_no_utilizable'}")
     stamp = (
         f"[RAG INTERCEPTOR] Bypass semántico — clonado desde **{source_id}** "
         f"(similitud coseno {similarity:.4f}). "

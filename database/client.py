@@ -811,6 +811,141 @@ def generate_text_embedding(text: str) -> list[float]:
     return []
 
 
+_RAG_BRAND_ATTR_KEYS = ("marca", "brand", "maker", "casa", "autor", "taller")
+_RAG_MODEL_ATTR_KEYS = ("modelo", "model", "referencia", "reference", "serie", "ref")
+_RAG_NOTAS_MAX = 520
+_RAG_INSC_MAX = 420
+
+
+def _pick_first_attr(attrs: dict, keys: tuple[str, ...]) -> str:
+    if not isinstance(attrs, dict):
+        return ""
+    for key in keys:
+        val = str(attrs.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _compact_rag_notes(*chunks: str, max_len: int = _RAG_NOTAS_MAX) -> str:
+    parts = [str(c).strip() for c in chunks if str(c or "").strip()]
+    if not parts:
+        return ""
+    return " | ".join(parts)[:max_len]
+
+
+def _inscripciones_from_forensic(forensic: dict) -> str:
+    if not isinstance(forensic, dict):
+        return ""
+    parts: list[str] = []
+    attrs = forensic.get("key_attributes") or {}
+    if isinstance(attrs, dict):
+        for key, raw in attrs.items():
+            key_l = str(key or "").casefold()
+            if any(
+                token in key_l
+                for token in ("punzon", "cuño", "cuo", "inscrip", "sello", "serial", "serie", "poinçon")
+            ):
+                val = str(raw or "").strip()
+                if val:
+                    parts.append(f"{key}: {val}")
+    serial = forensic.get("serial_decoding") or {}
+    if isinstance(serial, dict):
+        raw_serial = str(serial.get("serial_number_raw") or "").strip()
+        if raw_serial:
+            parts.append(f"serie {raw_serial}")
+    for row in forensic.get("preguntas_resueltas") or []:
+        if not isinstance(row, dict):
+            continue
+        ans = str(row.get("respuesta_usuario") or "").strip()
+        if ans and ans not in ("—", "-"):
+            q = str(row.get("pregunta_original") or "")[:60]
+            parts.append(f"{q}→{ans[:80]}" if q else ans[:120])
+        if len(parts) >= 8:
+            break
+    return "; ".join(parts)[:_RAG_INSC_MAX]
+
+
+def build_rag_fingerprint_from_forensic(metadata: dict, forensic: dict) -> dict[str, str]:
+    meta = dict(metadata or {})
+    fore = dict(forensic or {})
+    attrs = fore.get("key_attributes") or {}
+    if not isinstance(attrs, dict):
+        attrs = {}
+    tipo = (
+        str(fore.get("suggested_title") or "").strip()
+        or str(fore.get("item_type") or "").strip()
+        or str(fore.get("category_name") or "").strip()
+        or str(attrs.get("tipologia_objeto") or attrs.get("tipologia") or "").strip()
+        or str(meta.get("custom_title") or meta.get("object_description") or "").strip()
+    )
+    marca = _pick_first_attr(attrs, _RAG_BRAND_ATTR_KEYS) or str(meta.get("custom_brand") or "").strip()
+    return {
+        "tipo": tipo,
+        "marca": marca,
+        "modelo": _pick_first_attr(attrs, _RAG_MODEL_ATTR_KEYS),
+        "taxonomy": str(fore.get("taxonomy_key") or meta.get("domain_taxonomy") or "").strip(),
+        "materiales": ", ".join(str(m).strip() for m in (fore.get("primary_materials") or []) if str(m).strip()),
+        "pureza": str(fore.get("purity_or_grade") or "").strip(),
+        "peso_volumen": str(fore.get("estimated_weight_or_volume") or "").strip(),
+        "inscripciones": _inscripciones_from_forensic(fore),
+        "notas_clave": _compact_rag_notes(
+            fore.get("technical_summary"),
+            meta.get("intake_notes"),
+            *(str(a).strip() for a in (fore.get("anomalies_detected") or [])[:2]),
+        ),
+    }
+
+
+def build_rag_fingerprint_from_intake(
+    metadata: dict | None,
+    *,
+    object_description: str = "",
+    intake_notes: str = "",
+    context_notes: str = "",
+    custom_title: str = "",
+) -> dict[str, str]:
+    meta = dict(metadata or {})
+    forensic = meta.get("forensic_report")
+    if isinstance(forensic, dict) and forensic:
+        return build_rag_fingerprint_from_forensic(meta, forensic)
+    return {
+        "tipo": (
+            custom_title or meta.get("custom_title") or object_description or meta.get("object_description") or ""
+        ).strip(),
+        "marca": str(meta.get("custom_brand") or "").strip(),
+        "modelo": "",
+        "taxonomy": str(meta.get("domain_taxonomy") or "").strip(),
+        "materiales": "",
+        "pureza": "",
+        "peso_volumen": "",
+        "inscripciones": "",
+        "notas_clave": _compact_rag_notes(intake_notes, context_notes, object_description),
+    }
+
+
+def compose_rag_semantic_document(fingerprint: dict[str, str]) -> str:
+    """Núcleo compartido consulta/indexación (sin dictamen ni mercado)."""
+    fp = dict(fingerprint or {})
+    rows = (
+        ("Categoría/tipo", "tipo"),
+        ("Marca/autor/taller", "marca"),
+        ("Modelo/referencia", "modelo"),
+        ("Taxonomía", "taxonomy"),
+        ("Materiales", "materiales"),
+        ("Pureza/grado", "pureza"),
+        ("Peso/volumen", "peso_volumen"),
+        ("Punzones/inscripciones", "inscripciones"),
+        ("Notas clave", "notas_clave"),
+    )
+    lines: list[str] = []
+    for label, key in rows:
+        val = str(fp.get(key) or "").strip()
+        if val and val.casefold() not in ("—", "-", "n/a", "na", "desconocido"):
+            lines.append(f"{label}: {val}")
+    return "\n".join(lines)
+
+
 def compose_rag_intake_query_text(
     *,
     object_description: str = "",
@@ -818,109 +953,48 @@ def compose_rag_intake_query_text(
     context_notes: str = "",
     custom_title: str = "",
     image_ref: str = "",
+    expedient_meta: dict | None = None,
 ) -> str:
-    """Texto de consulta pre-peritaje (alineado con la cabecera de indexación post-MoE)."""
-    title = (custom_title or object_description or "Pieza sin título").strip()
-    tipologia = title
-    lines = [
-        f"TIPO/PIEZA: {tipologia}",
-        f"Título expediente: {title}" if custom_title else "",
-        f"Descripción objeto: {object_description.strip()}" if object_description.strip() else "",
-        f"Notas de ingreso: {intake_notes.strip()[:1200]}" if intake_notes.strip() else "",
-        f"Notas perito / contexto: {context_notes.strip()[:2000]}" if context_notes.strip() else "",
-        f"Evidencia fotográfica: {image_ref.strip()}" if image_ref.strip() else "",
-    ]
-    return "\n".join(line for line in lines if line).strip()
+    """Texto de consulta pre-peritaje (mismo núcleo que indexación post-MoE)."""
+    _ = image_ref  # no se vectoriza la URL de imagen (ruido asimétrico)
+    meta = dict(expedient_meta or {})
+    fp = build_rag_fingerprint_from_intake(
+        meta,
+        object_description=object_description or str(meta.get("object_description") or ""),
+        intake_notes=intake_notes or str(meta.get("intake_notes") or ""),
+        context_notes=context_notes or str(meta.get("context_notes") or ""),
+        custom_title=custom_title or str(meta.get("custom_title") or ""),
+    )
+    return compose_rag_semantic_document(fp)
 
 
-def _forensic_hallazgos_lines(forensic: dict) -> list[str]:
-    if not isinstance(forensic, dict):
-        return []
-    lines: list[str] = []
-    suggested = str(forensic.get("suggested_title") or "").strip()
-    if suggested:
-        lines.append(f"Título pericial: {suggested}")
-    item = str(forensic.get("item_type") or "").strip()
-    if item:
-        lines.append(f"Tipología anatomía: {item}")
-    anomalies = forensic.get("anomalies_detected") or []
-    if isinstance(anomalies, list) and anomalies:
-        short = "; ".join(str(a).strip() for a in anomalies[:4] if str(a).strip())
-        if short:
-            lines.append(f"Hallazgos/anomalías: {short[:600]}")
-    resolved = forensic.get("preguntas_resueltas") or []
-    if isinstance(resolved, list) and resolved:
-        conf = [
-            f"{str(r.get('pregunta_original') or '')[:80]} → {str(r.get('respuesta_usuario') or '')[:80]}"
-            for r in resolved[:5]
-            if isinstance(r, dict)
-        ]
-        if conf:
-            lines.append("Inscripciones/datos humanos confirmados: " + " | ".join(conf))
-    return lines
+def historical_match_is_usable(expedient_metadata: dict | None, forensic_report: dict | None) -> tuple[bool, str]:
+    meta = dict(expedient_metadata or {})
+    forensic = dict(forensic_report or {}) if isinstance(forensic_report, dict) else {}
+    if not forensic:
+        return False, "forensic_report_ausente"
+    if not str(forensic.get("technical_summary") or "").strip():
+        return False, "forensic_report_sin_resumen_tecnico"
+    dictamen = str(meta.get("dictamen_text") or "").strip()
+    if not dictamen:
+        return False, "dictamen_ausente"
+    if dictamen.startswith("[ERR") or dictamen.startswith("Error"):
+        return False, "dictamen_error"
+    return True, "ok"
 
 
-def compose_case_summary_for_embedding(case_id: str, metadata: dict, dictamen_text: str) -> str:
-    """Texto consolidado para memoria vectorial de galería (post-peritaje forense)."""
+def compose_case_summary_for_embedding(case_id: str, metadata: dict, dictamen_text: str = "") -> str:
+    """Huella forense compacta para pgvector (sin dictamen ni bloques de mercado)."""
     meta = dict(metadata or {})
     forensic = dict(meta.get("forensic_report") or {})
-    market = dict(meta.get("market_valuation_report") or {})
-    logistics = dict(meta.get("logistics_arbitrage_report") or {})
-    attrs = forensic.get("key_attributes") or {}
-    if not isinstance(attrs, dict):
-        attrs = {}
-
-    tipologia = (
-        forensic.get("suggested_title")
-        or forensic.get("category_name")
-        or attrs.get("tipologia_objeto")
-        or attrs.get("tipologia")
-        or meta.get("custom_title")
-        or meta.get("object_description")
-        or "Pieza"
-    )
-    marca = (
-        attrs.get("marca")
-        or attrs.get("brand")
-        or attrs.get("maker")
-        or meta.get("custom_brand")
-        or "Marca no identificada"
-    )
-    modelo = (
-        attrs.get("modelo")
-        or attrs.get("model")
-        or attrs.get("referencia")
-        or attrs.get("reference")
-        or meta.get("custom_title")
-        or "Modelo no identificado"
-    )
-    descripcion = (forensic.get("technical_summary") or meta.get("intake_notes") or "").strip()
-    headline = f"TIPO/PIEZA: {tipologia} — {marca} {modelo}".strip()
-    if descripcion:
-        headline = f"{headline} — {descripcion[:800]}"
-
-    materials = ", ".join(forensic.get("primary_materials") or [])
-    attrs_line = "; ".join(f"{k}: {v}" for k, v in attrs.items() if str(v or "").strip())
-    taxonomy = meta.get("domain_taxonomy") or forensic.get("taxonomy_key") or "—"
-    lines = [
-        headline,
-        f"EXPEDIENTE {case_id}",
-        f"Taxonomía: {taxonomy}",
-        f"Materiales: {materials or '—'}",
-        f"Pureza/grado: {forensic.get('purity_or_grade') or '—'}",
-        f"Peso/volumen: {forensic.get('estimated_weight_or_volume') or '—'}",
-        f"Atributos: {attrs_line or '—'}",
-    ]
-    lines.extend(_forensic_hallazgos_lines(forensic))
-    lines.extend(
-        [
-            f"Tendencia demanda (mercado): {market.get('demand_trend') or '—'}",
-            f"Rango valoración CH: {market.get('estimated_value_low')} - {market.get('estimated_value_high')} {market.get('currency') or 'EUR'}",
-            f"HS logístico: {logistics.get('hs_code_estimate') or '—'} · Hub: {logistics.get('recommended_primary_hub') or '—'}",
-            f"Dictamen (extracto): {(dictamen_text or '')[:2500]}",
-        ]
-    )
-    return "\n".join(line for line in lines if line and str(line).strip())
+    fp = build_rag_fingerprint_from_forensic(meta, forensic)
+    doc = compose_rag_semantic_document(fp)
+    cid = (case_id or "").strip()
+    if cid and doc:
+        doc = f"{doc}\nRef interna: {cid}"
+    elif cid:
+        doc = f"Ref interna: {cid}"
+    return doc.strip()
 
 
 def expedient_eligible_for_rag_index(metadata: dict, dictamen_text: str = "") -> tuple[bool, str]:
@@ -988,7 +1062,7 @@ def sync_case_embedding_from_expedient(case_id: str, metadata: dict, dictamen_te
         return False
     meta["domain_taxonomy"] = taxonomy
     summary = compose_case_summary_for_embedding(cid, meta, dictamen_text)
-    if len(summary.strip()) < 48:
+    if len(summary.strip()) < 24:
         print(f"[RAG] Indexación omitida para {cid}: resumen_embedding_corto", flush=True)
         return False
     return upsert_case_embedding(cid, taxonomy, summary)
@@ -1067,7 +1141,7 @@ def _fetch_top_case_embedding_match(
 
 def search_similar_historical_case(
     query_embedding: list[float],
-    threshold: float = 0.95,
+    threshold: float = 0.86,
     *,
     exclude_case_id: str | None = None,
 ) -> dict | None:
@@ -1101,13 +1175,18 @@ def search_similar_historical_case(
             return None
         meta = get_case_expedient_metadata(candidate_id)
         forensic = meta.get("forensic_report") or {}
-        if not isinstance(forensic, dict) or not forensic:
+        usable, reason = historical_match_is_usable(meta, forensic if isinstance(forensic, dict) else None)
+        if not usable:
             print(
                 f"[RAG] sin_match candidate={candidate_id} top_score={similarity:.4f} "
-                f"motivo=expediente_sin_forense_persistido",
+                f"threshold={thr:.4f} motivo={reason}",
                 flush=True,
             )
             return None
+        print(
+            f"[RAG] match_ok candidate={candidate_id} top_score={similarity:.4f} threshold={thr:.4f}",
+            flush=True,
+        )
         return {
             "case_id": candidate_id,
             "taxonomy_key": top.get("taxonomy_key"),
