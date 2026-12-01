@@ -449,6 +449,12 @@ def _expedient_metadata_from_case(case: Case | None) -> dict:
         "global_audit_trail": dossier.get("global_audit_trail") or [],
         "manual_jewelry_mode": dossier.get("manual_jewelry_mode"),
         "expert_evidence": dossier.get("expert_evidence") or [],
+        "workflow_state": dossier.get("workflow_state") or "",
+        "market_value_range": dossier.get("market_value_range") or "",
+        "market_valuation_low": dossier.get("market_valuation_low"),
+        "market_valuation_high": dossier.get("market_valuation_high"),
+        "min_price": dossier.get("min_price"),
+        "max_price": dossier.get("max_price"),
     }
 
 

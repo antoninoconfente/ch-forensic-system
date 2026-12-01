@@ -447,6 +447,8 @@ def _case_needs_archive(case_id: str, metadata: dict | None = None) -> bool:
     if case_id and not meta.get("status"):
         meta = dict(get_case_view_model(case_id) or cloud_case_metadata(case_id) or {})
     status = str(meta.get("status") or "").lower()
+    if status == "dictaminado":
+        return True
     if status == "draft" or not status:
         return True
     if _case_is_formally_archived(case_id, meta):
@@ -519,6 +521,18 @@ def _build_autosave_payload(
         "global_audit_trail": draft_extras.get("global_audit_trail") or [],
         "expert_evidence": draft_extras.get("expert_evidence") or [],
     }
+    for key in (
+        "market_value_range",
+        "market_valuation_low",
+        "market_valuation_high",
+        "min_price",
+        "max_price",
+        "workflow_state",
+    ):
+        if investigation.get(key) not in (None, ""):
+            payload[key] = investigation.get(key)
+        elif draft_extras.get(key) not in (None, ""):
+            payload[key] = draft_extras.get(key)
     propagate_audit_trail_to_root(payload)
     sync_master_global_audit_trail(payload)
     from utils.expedient_workflow import apply_expedient_state_transition
@@ -532,7 +546,12 @@ def _build_autosave_payload(
         payload["workflow_state"] = draft_extras.get("workflow_state") or "AWAITING_EXPERT"
     elif str(suggested or "").lower() == "dictaminado" or str(payload.get("status") or "").lower() == "dictaminado":
         payload["status"] = "dictaminado"
-        payload["workflow_state"] = payload.get("workflow_state") or "DICTAMINADO"
+        payload["workflow_state"] = (
+            payload.get("workflow_state")
+            or draft_extras.get("workflow_state")
+            or investigation.get("workflow_state")
+            or "COMPLETED"
+        )
     elif str(payload.get("status") or "").lower() != "dictaminado":
         payload["status"] = "draft"
     if draft_extras.get("workflow_state") and not investigation.get("rfi_paused"):
@@ -595,6 +614,12 @@ def _metadata_from_case(case: Case) -> dict:
         "global_audit_trail": dossier.get("global_audit_trail") or [],
         "manual_jewelry_mode": dossier.get("manual_jewelry_mode"),
         "expert_evidence": dossier.get("expert_evidence") or [],
+        "workflow_state": dossier.get("workflow_state") or "",
+        "market_value_range": dossier.get("market_value_range") or "",
+        "market_valuation_low": dossier.get("market_valuation_low"),
+        "market_valuation_high": dossier.get("market_valuation_high"),
+        "min_price": dossier.get("min_price"),
+        "max_price": dossier.get("max_price"),
     }
 
 
@@ -645,6 +670,12 @@ def persist_cloud_case(
         "global_audit_trail": meta.get("global_audit_trail") or [],
         "manual_jewelry_mode": meta.get("manual_jewelry_mode"),
         "expert_evidence": meta.get("expert_evidence") or [],
+        "workflow_state": meta.get("workflow_state") or "",
+        "market_value_range": meta.get("market_value_range") or "",
+        "market_valuation_low": meta.get("market_valuation_low"),
+        "market_valuation_high": meta.get("market_valuation_high"),
+        "min_price": meta.get("min_price"),
+        "max_price": meta.get("max_price"),
     }
     columns = _gemology_columns(gem_block)
     sources = list(image_sources if image_sources is not None else meta.get("evidence_urls") or [])
@@ -1812,6 +1843,10 @@ def index_page():
         dictamen_text = renumber_markdown_headers(
             case_metadata.get("dictamen_text") or "No se ha encontrado el contenido del dictamen."
         )
+        latest_dictamen = state.get("last_dictamen")
+        if latest_dictamen and state.get("selected_case_id") == case_id:
+            dictamen_text = renumber_markdown_headers(str(latest_dictamen))
+            case_metadata = {**case_metadata, "dictamen_text": dictamen_text}
 
         maker, real_title = _extract_product_identity_from_dictamen(dictamen_text, case_metadata)
         val_info = _extract_true_market_valuation(dictamen_text, case_metadata)

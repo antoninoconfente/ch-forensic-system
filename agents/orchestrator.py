@@ -15,7 +15,9 @@ from agents.schemas import (
     LogisticsArbitrageReport,
     MarketValuationReport,
     ResolvedRequest,
+    coerce_llm_valuation_amount,
     format_valuation_amount,
+    format_valuation_band,
     infer_parent_domain,
     serial_decoding_dict,
 )
@@ -25,6 +27,7 @@ from utils.parsers import pending_actionable_requests
 from agents.rag_interceptor import build_investigation_payload_from_rag_match, run_rag_bypass
 from utils.rfi_workflow import (
     WORKFLOW_AWAITING_EXPERT,
+    WORKFLOW_COMPLETED,
     apply_rfi_pause_to_metadata,
     build_rfi_pause_dictamen,
 )
@@ -389,6 +392,81 @@ def _market_intelligence_block(report: MarketValuationReport | None) -> str:
         f"Comparables externos:\n{externals}\n"
         f"Razonamiento: {report.pricing_rationale}\n"
     )
+
+
+def _market_banner_fields_from_dump(market: dict | MarketValuationReport | None) -> dict:
+    """Proyecta la tasación MoE a campos que consumen NiceGUI (cabecera / autosave)."""
+    if market is None:
+        return {}
+    if hasattr(market, "model_dump"):
+        data = market.model_dump()
+    elif isinstance(market, dict):
+        data = dict(market)
+    else:
+        return {}
+    cur = str(data.get("currency") or data.get("valuation_currency") or "EUR").strip()
+    low_c = coerce_llm_valuation_amount(
+        data.get("estimated_value_low") if data.get("estimated_value_low") not in (None, "") else data.get("valuation_low")
+    )
+    high_c = coerce_llm_valuation_amount(
+        data.get("estimated_value_high") if data.get("estimated_value_high") not in (None, "") else data.get("valuation_high")
+    )
+    if (low_c == "" or low_c is None) and (high_c == "" or high_c is None):
+        return {}
+    range_label = format_valuation_band(low_c, high_c, currency=cur)
+    try:
+        low_f = float(low_c) if isinstance(low_c, (int, float)) else float(str(low_c).replace(",", "."))
+        high_f = float(high_c) if isinstance(high_c, (int, float)) else float(str(high_c).replace(",", "."))
+    except (TypeError, ValueError):
+        low_f = high_f = None
+    out = {"market_value_range": range_label, "market_valuation_report": data}
+    if low_f is not None:
+        out["market_valuation_low"] = low_f
+        out["min_price"] = low_f
+    if high_f is not None:
+        out["market_valuation_high"] = high_f
+        out["max_price"] = high_f
+    return out
+
+
+def _inject_header_market_band(dictamen_text: str, report: MarketValuationReport | None) -> str:
+    """Inserta banda canónica al final del dictamen (prioridad en parsers de cabecera)."""
+    if report is None or str(dictamen_text or "").startswith("[ERR"):
+        return dictamen_text
+    fields = _market_banner_fields_from_dump(report)
+    low_f = fields.get("market_valuation_low")
+    high_f = fields.get("market_valuation_high")
+    if low_f is None or high_f is None:
+        return dictamen_text
+    low_i, high_i = int(round(low_f)), int(round(high_f))
+    line = (
+        f"\n\n---\n"
+        f"**Mercado Secundario Minorista** | {low_i} € – {high_i} €\n"
+    )
+    return f"{dictamen_text.rstrip()}{line}"
+
+
+def _seal_investigation_completion(
+    pipeline_meta: dict,
+    draft_extras: dict,
+    *,
+    market_dump: dict | None,
+) -> dict:
+    """Cierra la máquina de estados tras tasación completa (sin RFI)."""
+    from utils.expedient_workflow import market_valuation_is_computed
+
+    projection = _market_banner_fields_from_dump(market_dump)
+    if projection:
+        pipeline_meta.update({k: v for k, v in projection.items() if k != "market_valuation_report"})
+        draft_extras.update({k: v for k, v in projection.items() if k != "market_valuation_report"})
+    if not market_valuation_is_computed(market_dump or {}):
+        return projection
+    pipeline_meta["status"] = "dictaminado"
+    pipeline_meta["workflow_state"] = WORKFLOW_COMPLETED
+    draft_extras["workflow_state"] = WORKFLOW_COMPLETED
+    draft_extras["suggested_status"] = "dictaminado"
+    _council_log("[MoE] Pipeline cerrado — status=dictaminado, workflow=COMPLETED")
+    return projection
 
 
 def _append_market_dictamen(dictamen_text: str, report: MarketValuationReport | None) -> str:
@@ -780,6 +858,7 @@ class ExpertCouncilOrchestrator:
         if parsed_forensic is not None:
             dictamen_text = _append_forensic_dictamen(dictamen_text, parsed_forensic)
         dictamen_text = _append_market_dictamen(dictamen_text, market_report)
+        dictamen_text = _inject_header_market_band(dictamen_text, market_report)
         dictamen_text = _append_logistics_dictamen(dictamen_text, logistics_report)
         dictamen_text = renumber_markdown_headers(dictamen_text)
 
@@ -831,6 +910,11 @@ class ExpertCouncilOrchestrator:
         draft_extras["workflow_state"] = pipeline_meta.get("workflow_state")
         if str(pipeline_meta.get("status") or "").lower() == "dictaminado":
             draft_extras["suggested_status"] = "dictaminado"
+        banner_projection = _seal_investigation_completion(
+            pipeline_meta,
+            draft_extras,
+            market_dump=market_dump,
+        )
 
         if (case_id or "").strip() and forensic_dump:
             from database.client import sync_case_embedding_from_expedient
@@ -846,8 +930,17 @@ class ExpertCouncilOrchestrator:
             "market_valuation_report": market_dump,
             "logistics_arbitrage_report": logistics_dump,
             "draft_extras": draft_extras,
+            "status": pipeline_meta.get("status"),
             "workflow_state": pipeline_meta.get("workflow_state"),
             "suggested_status": draft_extras.get("suggested_status"),
+            "market_value_range": banner_projection.get("market_value_range")
+            or draft_extras.get("market_value_range"),
+            "market_valuation_low": banner_projection.get("market_valuation_low")
+            or draft_extras.get("market_valuation_low"),
+            "market_valuation_high": banner_projection.get("market_valuation_high")
+            or draft_extras.get("market_valuation_high"),
+            "min_price": banner_projection.get("min_price") or draft_extras.get("min_price"),
+            "max_price": banner_projection.get("max_price") or draft_extras.get("max_price"),
             "master_global_audit_trail": draft_extras.get("master_global_audit_trail"),
             "global_audit_trail": draft_extras.get("global_audit_trail"),
             "ai_connection_errors": ai_connection_errors,
@@ -933,6 +1026,7 @@ class ExpertCouncilOrchestrator:
             updated_dictamen = f"[ERR] {exc}"
         if market_report is not None and updated_dictamen and not str(updated_dictamen).startswith("[ERR"):
             updated_dictamen = _append_market_dictamen(updated_dictamen, market_report)
+            updated_dictamen = _inject_header_market_band(updated_dictamen, market_report)
             updated_dictamen = renumber_markdown_headers(updated_dictamen)
 
         stored = dict(metadata)
@@ -954,6 +1048,14 @@ class ExpertCouncilOrchestrator:
 
         refreshed_dictamen = updated_dictamen or dictamen_text
         stored = apply_expedient_state_transition(stored, refreshed_dictamen)
+        market_dump_rec = stored.get("market_valuation_report")
+        if market_report is not None:
+            market_dump_rec = market_report.model_dump()
+        banner_projection = _seal_investigation_completion(
+            stored,
+            stored,
+            market_dump=market_dump_rec if isinstance(market_dump_rec, dict) else None,
+        )
         if (case_id or "").strip() and stored.get("forensic_report"):
             from database.client import sync_case_embedding_from_expedient
 
@@ -965,10 +1067,18 @@ class ExpertCouncilOrchestrator:
         return {
             "dictamen_text": refreshed_dictamen,
             "market_valuation_report": stored.get("market_valuation_report"),
+            "status": stored.get("status"),
             "workflow_state": stored.get("workflow_state"),
             "suggested_status": stored.get("status")
             if str(stored.get("workflow_state") or "").upper() in ("DICTAMINADO", "COMPLETED")
             else None,
+            "market_value_range": banner_projection.get("market_value_range") or stored.get("market_value_range"),
+            "market_valuation_low": banner_projection.get("market_valuation_low")
+            or stored.get("market_valuation_low"),
+            "market_valuation_high": banner_projection.get("market_valuation_high")
+            or stored.get("market_valuation_high"),
+            "min_price": banner_projection.get("min_price") or stored.get("min_price"),
+            "max_price": banner_projection.get("max_price") or stored.get("max_price"),
             "global_audit_trail": stored.get("global_audit_trail"),
             "master_global_audit_trail": stored.get("master_global_audit_trail"),
             "successful_queries": stored.get("successful_queries"),

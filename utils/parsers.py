@@ -235,6 +235,25 @@ def _extract_true_market_valuation(dictamen: str, metadata: dict = None) -> dict
 
     from utils.expedient_workflow import market_valuation_is_computed
 
+    banner = str(meta.get("market_value_range") or "").strip()
+    market_struct = meta.get("market_valuation_report") or {}
+    if banner and market_valuation_is_computed(market_struct):
+        mid = None
+        low = meta.get("market_valuation_low", meta.get("min_price"))
+        high = meta.get("market_valuation_high", meta.get("max_price"))
+        try:
+            if low is not None and high is not None:
+                mid = round((float(low) + float(high)) / 2.0, 2)
+        except (TypeError, ValueError):
+            mid = None
+        return {
+            "display": banner,
+            "mid_eur": mid,
+            "wholesale": "—",
+            "auction": "—",
+            "retail": banner,
+        }
+
     def _find_band(keywords: str):
         pat = rf"(?is)(?:{keywords})[^\n\|]*\|?\s*€?\s*(\d{{2,6}}(?:[\.,]\d{{3}})?)\s*€?\s*[-–—a]\s*€?\s*(\d{{2,6}}(?:[\.,]\d{{3}})?)\s*€?"
         matches = list(re.finditer(pat, text))
@@ -262,7 +281,6 @@ def _extract_true_market_valuation(dictamen: str, metadata: dict = None) -> dict
     header_label = _commercial_band_label(commercial_band)
     header_mid = _commercial_mid_eur(commercial_band)
 
-    market_struct = meta.get("market_valuation_report") or {}
     struct_label, struct_mid = (None, None)
     if market_valuation_is_computed(market_struct):
         struct_label, struct_mid = _structured_market_commercial_label(market_struct)
