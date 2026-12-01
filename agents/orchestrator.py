@@ -237,21 +237,6 @@ def _merge_expedient_metadata(case_id: str, prior_case_extras: dict | None) -> d
     return merged
 
 
-def _rag_intercept_query_text(context_notes: str, object_description: str, expedient: dict) -> str:
-    parts: list[str] = []
-    for key in ("intake_notes", "context_notes", "object_description", "custom_title"):
-        chunk = str(expedient.get(key) or "").strip()
-        if chunk:
-            parts.append(chunk)
-    body = (context_notes or "").strip()
-    if body and body not in parts:
-        parts.append(body)
-    desc = (object_description or "").strip()
-    if desc and desc not in parts:
-        parts.append(desc)
-    return "\n".join(parts).strip()
-
-
 def _primary_evidence_path(image_paths: list | None) -> str:
     for src in image_paths or []:
         if src:
@@ -675,20 +660,23 @@ class ExpertCouncilOrchestrator:
         if not prior_forensic_report:
             try:
                 rag_match = run_rag_bypass(
-                    evidencia_texto=_rag_intercept_query_text(
-                        context_notes,
-                        object_description,
-                        prior_extras,
-                    ),
+                    evidencia_texto=context_notes,
                     evidencia_imagen_url=_primary_evidence_path(image_paths),
                     object_description=(
                         str(prior_extras.get("custom_title") or "").strip()
                         or object_description
                     ),
                     exclude_case_id=(case_id or "").strip() or None,
+                    expedient_meta=prior_extras,
                 )
                 if rag_match:
-                    print("[RAG INTERCEPTOR] 🟢 MATCH ENCONTRADO. Bypass activado.", flush=True)
+                    score = float(rag_match.get("similarity") or 0.0)
+                    source = rag_match.get("case_id")
+                    print(
+                        f"[RAG INTERCEPTOR] 🟢 MATCH ENCONTRADO. Bypass activado. "
+                        f"case_id={source} top_score={score:.4f}",
+                        flush=True,
+                    )
                     return build_investigation_payload_from_rag_match(
                         rag_match,
                         target_case_id=case_id,

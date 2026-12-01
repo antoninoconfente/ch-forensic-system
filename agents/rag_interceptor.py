@@ -7,7 +7,11 @@ import os
 from typing import Any
 
 from agents.schemas import coerce_llm_valuation_amount, format_valuation_band
-from database.client import generate_text_embedding, search_similar_historical_case
+from database.client import (
+    compose_rag_intake_query_text,
+    generate_text_embedding,
+    search_similar_historical_case,
+)
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
 from utils.expedient_workflow import apply_expedient_state_transition
 from utils.markdown_format import renumber_markdown_headers
@@ -57,19 +61,20 @@ def compose_intercept_query_text(
     *,
     evidencia_imagen_url: str = "",
     object_description: str = "",
+    expedient_meta: dict | None = None,
 ) -> str:
-    """Texto de consulta para embedding (notas del perito + contexto visual declarado)."""
-    chunks: list[str] = []
-    desc = (object_description or "").strip()
-    if desc:
-        chunks.append(f"Objeto / clasificación visual: {desc}")
-    body = (evidencia_texto or "").strip()
-    if body:
-        chunks.append(body)
-    img = (evidencia_imagen_url or "").strip()
-    if img:
-        chunks.append(f"Referencia evidencia fotográfica: {img}")
-    return "\n".join(chunks).strip()
+    """Texto de consulta para embedding (alineado con indexación post-MoE)."""
+    meta = dict(expedient_meta or {})
+    combined_context = (evidencia_texto or "").strip()
+    if meta.get("context_notes") and str(meta.get("context_notes")).strip() not in combined_context:
+        combined_context = f"{meta.get('context_notes')}\n\n{combined_context}".strip()
+    return compose_rag_intake_query_text(
+        object_description=object_description or str(meta.get("object_description") or ""),
+        intake_notes=str(meta.get("intake_notes") or ""),
+        context_notes=combined_context,
+        custom_title=str(meta.get("custom_title") or ""),
+        image_ref=evidencia_imagen_url or "",
+    )
 
 
 def run_rag_bypass(
@@ -79,6 +84,7 @@ def run_rag_bypass(
     object_description: str = "",
     exclude_case_id: str | None = None,
     similarity_threshold: float | None = None,
+    expedient_meta: dict | None = None,
 ) -> dict[str, Any] | None:
     """
     a) Embedding del intake forense inicial.
@@ -86,22 +92,42 @@ def run_rag_bypass(
     c) Si similitud > umbral, devuelve ForensicReport y dossier técnico del caso origen.
     d) Si no hay match, None.
     """
+    threshold = _resolve_similarity_threshold(similarity_threshold)
     query_text = compose_intercept_query_text(
         evidencia_texto,
         evidencia_imagen_url=evidencia_imagen_url,
         object_description=object_description,
+        expedient_meta=expedient_meta,
     )
     if len(query_text.strip()) < 12:
+        print(
+            f"[RAG] top_score=None candidate=None threshold={threshold:.4f} "
+            f"motivo=query_intake_demasiado_corta ({len(query_text.strip())} chars)",
+            flush=True,
+        )
         return None
     vector = generate_text_embedding(query_text)
     if not vector:
+        print(
+            f"[RAG] top_score=None candidate=None threshold={threshold:.4f} motivo=embedding_no_generado",
+            flush=True,
+        )
         return None
-    threshold = _resolve_similarity_threshold(similarity_threshold)
+    print(
+        f"[RAG INTERCEPTOR] Consulta vectorizada ({len(query_text)} chars) · umbral={threshold:.4f}",
+        flush=True,
+    )
     match = search_similar_historical_case(
         vector,
         threshold=threshold,
         exclude_case_id=exclude_case_id,
     )
+    if match:
+        print(
+            f"[RAG INTERCEPTOR] Match confirmado case_id={match.get('case_id')} "
+            f"top_score={float(match.get('similarity') or 0.0):.4f} threshold={threshold:.4f}",
+            flush=True,
+        )
     return match
 
 
@@ -127,12 +153,20 @@ def build_investigation_payload_from_rag_match(
     market = copy.deepcopy(match.get("market_valuation_report") or {})
     logistics = copy.deepcopy(match.get("logistics_arbitrage_report") or {})
     dictamen = (match.get("dictamen_text") or "").strip()
+    if not dictamen or dictamen.startswith("[ERR"):
+        raise ValueError("Dictamen histórico ausente o inválido para bypass RAG")
     stamp = (
-        f"[RAG INTERCEPTOR] Bypass semántico activado — clonado desde expediente **{source_id}** "
-        f"(similitud coseno {similarity:.3f}). Recomendada validación visual humana."
+        f"[RAG INTERCEPTOR] Bypass semántico — clonado desde **{source_id}** "
+        f"(similitud coseno {similarity:.4f}). "
+        "Dictamen derivado de coincidencia histórica; **pendiente validación visual humana**."
+    )
+    validation_banner = (
+        "## Validación requerida\n\n"
+        "Este expediente se generó por **coincidencia RAG** con galería CH. "
+        "Confirme fotográficamente la pieza antes de archivar o comercializar.\n\n"
     )
     dictamen = renumber_markdown_headers(
-        f"## Nota de caché semántica\n\n{stamp}\n\n---\n\n{dictamen}".strip()
+        f"{validation_banner}## Nota de caché semántica\n\n{stamp}\n\n---\n\n{dictamen}".strip()
     )
     taxonomy = (
         forensic.get("taxonomy_key")
@@ -161,6 +195,8 @@ def build_investigation_payload_from_rag_match(
         "successful_queries": [],
         "expert_evidence": [],
         "rag_bypass": True,
+        "rag_historical_match": True,
+        "rag_pending_human_validation": True,
         "rag_bypass_source_case_id": source_id,
         "rag_bypass_similarity": similarity,
         "workflow_state": WORKFLOW_COMPLETED,
@@ -205,5 +241,8 @@ def build_investigation_payload_from_rag_match(
         "global_audit_trail": draft_extras.get("global_audit_trail"),
         "ai_connection_errors": [],
         "rag_bypassed": True,
+        "rag_historical_match": True,
+        "rag_pending_human_validation": True,
         "rag_bypass_source_case_id": source_id,
+        "rag_bypass_similarity": similarity,
     }

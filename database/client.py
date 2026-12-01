@@ -811,6 +811,55 @@ def generate_text_embedding(text: str) -> list[float]:
     return []
 
 
+def compose_rag_intake_query_text(
+    *,
+    object_description: str = "",
+    intake_notes: str = "",
+    context_notes: str = "",
+    custom_title: str = "",
+    image_ref: str = "",
+) -> str:
+    """Texto de consulta pre-peritaje (alineado con la cabecera de indexación post-MoE)."""
+    title = (custom_title or object_description or "Pieza sin título").strip()
+    tipologia = title
+    lines = [
+        f"TIPO/PIEZA: {tipologia}",
+        f"Título expediente: {title}" if custom_title else "",
+        f"Descripción objeto: {object_description.strip()}" if object_description.strip() else "",
+        f"Notas de ingreso: {intake_notes.strip()[:1200]}" if intake_notes.strip() else "",
+        f"Notas perito / contexto: {context_notes.strip()[:2000]}" if context_notes.strip() else "",
+        f"Evidencia fotográfica: {image_ref.strip()}" if image_ref.strip() else "",
+    ]
+    return "\n".join(line for line in lines if line).strip()
+
+
+def _forensic_hallazgos_lines(forensic: dict) -> list[str]:
+    if not isinstance(forensic, dict):
+        return []
+    lines: list[str] = []
+    suggested = str(forensic.get("suggested_title") or "").strip()
+    if suggested:
+        lines.append(f"Título pericial: {suggested}")
+    item = str(forensic.get("item_type") or "").strip()
+    if item:
+        lines.append(f"Tipología anatomía: {item}")
+    anomalies = forensic.get("anomalies_detected") or []
+    if isinstance(anomalies, list) and anomalies:
+        short = "; ".join(str(a).strip() for a in anomalies[:4] if str(a).strip())
+        if short:
+            lines.append(f"Hallazgos/anomalías: {short[:600]}")
+    resolved = forensic.get("preguntas_resueltas") or []
+    if isinstance(resolved, list) and resolved:
+        conf = [
+            f"{str(r.get('pregunta_original') or '')[:80]} → {str(r.get('respuesta_usuario') or '')[:80]}"
+            for r in resolved[:5]
+            if isinstance(r, dict)
+        ]
+        if conf:
+            lines.append("Inscripciones/datos humanos confirmados: " + " | ".join(conf))
+    return lines
+
+
 def compose_case_summary_for_embedding(case_id: str, metadata: dict, dictamen_text: str) -> str:
     """Texto consolidado para memoria vectorial de galería (post-peritaje forense)."""
     meta = dict(metadata or {})
@@ -822,9 +871,11 @@ def compose_case_summary_for_embedding(case_id: str, metadata: dict, dictamen_te
         attrs = {}
 
     tipologia = (
-        forensic.get("category_name")
+        forensic.get("suggested_title")
+        or forensic.get("category_name")
         or attrs.get("tipologia_objeto")
         or attrs.get("tipologia")
+        or meta.get("custom_title")
         or meta.get("object_description")
         or "Pieza"
     )
@@ -844,7 +895,9 @@ def compose_case_summary_for_embedding(case_id: str, metadata: dict, dictamen_te
         or "Modelo no identificado"
     )
     descripcion = (forensic.get("technical_summary") or meta.get("intake_notes") or "").strip()
-    headline = f"{tipologia} {marca} {modelo} - {descripcion[:800]}".strip()
+    headline = f"TIPO/PIEZA: {tipologia} — {marca} {modelo}".strip()
+    if descripcion:
+        headline = f"{headline} — {descripcion[:800]}"
 
     materials = ", ".join(forensic.get("primary_materials") or [])
     attrs_line = "; ".join(f"{k}: {v}" for k, v in attrs.items() if str(v or "").strip())
@@ -857,12 +910,51 @@ def compose_case_summary_for_embedding(case_id: str, metadata: dict, dictamen_te
         f"Pureza/grado: {forensic.get('purity_or_grade') or '—'}",
         f"Peso/volumen: {forensic.get('estimated_weight_or_volume') or '—'}",
         f"Atributos: {attrs_line or '—'}",
-        f"Tendencia demanda (mercado): {market.get('demand_trend') or '—'}",
-        f"Rango valoración CH: {market.get('estimated_value_low')} - {market.get('estimated_value_high')} {market.get('currency') or 'EUR'}",
-        f"HS logístico: {logistics.get('hs_code_estimate') or '—'} · Hub: {logistics.get('recommended_primary_hub') or '—'}",
-        f"Dictamen (extracto): {(dictamen_text or '')[:2500]}",
     ]
+    lines.extend(_forensic_hallazgos_lines(forensic))
+    lines.extend(
+        [
+            f"Tendencia demanda (mercado): {market.get('demand_trend') or '—'}",
+            f"Rango valoración CH: {market.get('estimated_value_low')} - {market.get('estimated_value_high')} {market.get('currency') or 'EUR'}",
+            f"HS logístico: {logistics.get('hs_code_estimate') or '—'} · Hub: {logistics.get('recommended_primary_hub') or '—'}",
+            f"Dictamen (extracto): {(dictamen_text or '')[:2500]}",
+        ]
+    )
     return "\n".join(line for line in lines if line and str(line).strip())
+
+
+def expedient_eligible_for_rag_index(metadata: dict, dictamen_text: str = "") -> tuple[bool, str]:
+    """Solo indexa expedientes consolidados (sin RFI ni dictamen roto)."""
+    from utils.expedient_workflow import market_valuation_is_computed
+    from utils.parsers import parse_dictamen_sections, pending_actionable_requests
+
+    meta = dict(metadata or {})
+    text = (dictamen_text or meta.get("dictamen_text") or "").strip()
+    if not text:
+        return False, "dictamen_vacio"
+    if text.startswith("[ERR") or text.startswith("Error"):
+        return False, "dictamen_error"
+    forensic = meta.get("forensic_report") or {}
+    if not isinstance(forensic, dict) or not forensic:
+        return False, "forense_ausente"
+    if not str(forensic.get("technical_summary") or "").strip():
+        return False, "resumen_forense_vacio"
+    alerts, _ = parse_dictamen_sections(text)
+    if pending_actionable_requests(meta, alerts):
+        return False, "expert_requests_pendientes"
+    ws = str(meta.get("workflow_state") or "").upper()
+    st = str(meta.get("status") or "").lower()
+    if ws == "AWAITING_EXPERT" or st == "awaiting_expert":
+        return False, "workflow_rfi"
+    market = meta.get("market_valuation_report") or {}
+    has_market = market_valuation_is_computed(market)
+    consolidated = st in ("dictaminado", "active", "archived", "consolidated") or ws in (
+        "COMPLETED",
+        "DICTAMINADO",
+    )
+    if not has_market and not consolidated:
+        return False, "sin_tasacion_ni_cierre"
+    return True, "ok"
 
 
 def resolve_expedient_taxonomy_key(metadata: dict) -> str | None:
@@ -886,18 +978,18 @@ def sync_case_embedding_from_expedient(case_id: str, metadata: dict, dictamen_te
     if not cid:
         return False
     meta = dict(metadata or {})
-    forensic = meta.get("forensic_report") or {}
-    if not isinstance(forensic, dict) or not forensic:
-        return False
-    summary_seed = (forensic.get("technical_summary") or "").strip()
-    if not summary_seed:
+    ok, reason = expedient_eligible_for_rag_index(meta, dictamen_text)
+    if not ok:
+        print(f"[RAG] Indexación omitida para {cid}: {reason}", flush=True)
         return False
     taxonomy = resolve_expedient_taxonomy_key(meta)
     if not taxonomy:
+        print(f"[RAG] Indexación omitida para {cid}: taxonomía_indeterminada", flush=True)
         return False
     meta["domain_taxonomy"] = taxonomy
     summary = compose_case_summary_for_embedding(cid, meta, dictamen_text)
     if len(summary.strip()) < 48:
+        print(f"[RAG] Indexación omitida para {cid}: resumen_embedding_corto", flush=True)
         return False
     return upsert_case_embedding(cid, taxonomy, summary)
 
@@ -938,15 +1030,11 @@ def upsert_case_embedding(case_id: str, taxonomy_key: str, summary_text: str) ->
     return True
 
 
-def search_similar_historical_case(
+def _fetch_top_case_embedding_match(
     query_embedding: list[float],
-    threshold: float = 0.95,
     *,
     exclude_case_id: str | None = None,
 ) -> dict | None:
-    """Expediente histórico más cercano si la similitud coseno supera el umbral (768d)."""
-    if len(query_embedding) != _EMBEDDING_DIM:
-        return None
     q_literal = _vector_literal(query_embedding)
     exclude = (exclude_case_id or "").strip() or None
     sql = text(
@@ -962,28 +1050,68 @@ def search_similar_historical_case(
         LIMIT 1
         """
     )
+    with SessionLocal() as session:
+        row = session.execute(
+            sql,
+            {"query_vec": q_literal, "exclude_id": exclude},
+        ).mappings().first()
+    if not row:
+        return None
+    return {
+        "case_id": str(row.get("case_id") or "").strip(),
+        "taxonomy_key": row.get("taxonomy_key"),
+        "summary_text": row.get("summary_text") or "",
+        "similarity": float(row.get("similarity") or 0.0),
+    }
+
+
+def search_similar_historical_case(
+    query_embedding: list[float],
+    threshold: float = 0.95,
+    *,
+    exclude_case_id: str | None = None,
+) -> dict | None:
+    """Expediente histórico más cercano si la similitud coseno supera el umbral (768d)."""
+    thr = float(threshold)
+    if len(query_embedding) != _EMBEDDING_DIM:
+        print(
+            f"[RAG] top_score=None candidate=None threshold={thr:.4f} motivo=embedding_dimension_invalida",
+            flush=True,
+        )
+        return None
     try:
-        with SessionLocal() as session:
-            row = session.execute(
-                sql,
-                {"query_vec": q_literal, "exclude_id": exclude},
-            ).mappings().first()
-        if not row:
+        top = _fetch_top_case_embedding_match(query_embedding, exclude_case_id=exclude_case_id)
+        if not top or not top.get("case_id"):
+            print(
+                f"[RAG] top_score=None candidate=None threshold={thr:.4f} motivo=galeria_vacia_o_sin_candidatos",
+                flush=True,
+            )
             return None
-        similarity = float(row.get("similarity") or 0.0)
-        if similarity < float(threshold):
+        similarity = float(top.get("similarity") or 0.0)
+        candidate_id = str(top.get("case_id") or "")
+        print(
+            f"[RAG] top_score={similarity:.4f} candidate={candidate_id} threshold={thr:.4f}",
+            flush=True,
+        )
+        if similarity < thr:
+            print(
+                f"[RAG] sin_match motivo=bajo_umbral delta={thr - similarity:.4f}",
+                flush=True,
+            )
             return None
-        source_id = str(row.get("case_id") or "").strip()
-        if not source_id:
-            return None
-        meta = get_case_expedient_metadata(source_id)
+        meta = get_case_expedient_metadata(candidate_id)
         forensic = meta.get("forensic_report") or {}
         if not isinstance(forensic, dict) or not forensic:
+            print(
+                f"[RAG] sin_match candidate={candidate_id} top_score={similarity:.4f} "
+                f"motivo=expediente_sin_forense_persistido",
+                flush=True,
+            )
             return None
         return {
-            "case_id": source_id,
-            "taxonomy_key": row.get("taxonomy_key"),
-            "summary_text": row.get("summary_text") or "",
+            "case_id": candidate_id,
+            "taxonomy_key": top.get("taxonomy_key"),
+            "summary_text": top.get("summary_text") or "",
             "similarity": similarity,
             "expedient_metadata": meta,
             "forensic_report": forensic,
@@ -992,7 +1120,10 @@ def search_similar_historical_case(
             "dictamen_text": meta.get("dictamen_text") or "",
         }
     except Exception as exc:
-        print(f"[RAG] search_similar_historical_case falló: {exc}", flush=True)
+        print(
+            f"[RAG] top_score=None candidate=None threshold={thr:.4f} motivo=error ({exc})",
+            flush=True,
+        )
         return None
 
 
