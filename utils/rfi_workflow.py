@@ -48,6 +48,27 @@ def expert_rfi_channel_visible(metadata: dict | None) -> bool:
     return case_awaiting_expert(meta)
 
 
+def mesa_auditoria_visible(
+    metadata: dict | None,
+    *,
+    question_answers: dict | None = None,
+) -> bool:
+    """Mesa de Auditoría: pausa RFI activa o aportes humanos que deben seguir visibles/editables."""
+    meta = dict(metadata or {})
+    if expert_rfi_channel_visible(meta):
+        return True
+    qa = dict(question_answers if question_answers is not None else meta.get("question_answers") or {})
+    if any(str(v or "").strip() for v in qa.values()):
+        return True
+    from utils.resolved_audit_trail import bootstrap_resolved_audit_trail
+
+    if bootstrap_resolved_audit_trail(meta):
+        return True
+    if unresolved_forensic_requests(meta, alerts_text=str(meta.get("dictamen_text") or "")):
+        return True
+    return False
+
+
 def apply_rfi_pause_to_metadata(metadata: dict, *, forensic_report: dict | None = None) -> dict:
     meta = dict(metadata or {})
     meta.pop("pending_rfi", None)

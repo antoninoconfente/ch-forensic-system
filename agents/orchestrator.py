@@ -373,6 +373,8 @@ def _orchestrator_halt_for_rfi(
         "workflow_state": WORKFLOW_AWAITING_EXPERT,
         "suggested_status": "awaiting_expert",
         "resolved_audit_trail": audit_trail,
+        "question_answers": prior_extras.get("question_answers") or {},
+        "resolved_questions": prior_extras.get("resolved_questions") or [],
     }
     pipeline_meta = apply_rfi_pause_to_metadata(
         {
@@ -395,6 +397,8 @@ def _orchestrator_halt_for_rfi(
         draft_extras["master_global_audit_trail"] = pipeline_meta["master_global_audit_trail"]
     if pipeline_meta.get("global_audit_trail"):
         draft_extras["global_audit_trail"] = pipeline_meta["global_audit_trail"]
+    draft_extras.setdefault("question_answers", prior_extras.get("question_answers") or {})
+    draft_extras.setdefault("resolved_audit_trail", audit_trail)
 
     cid = (case_id or "").strip()
     if cid:
@@ -1176,6 +1180,8 @@ class ExpertCouncilOrchestrator:
                 "successful_queries": successful_queries,
                 "expert_evidence": expert_entries,
                 "resolved_audit_trail": resolved_audit_trail,
+                "question_answers": prior_extras.get("question_answers") or {},
+                "resolved_questions": prior_extras.get("resolved_questions") or [],
             }
         elif expert_entries:
             draft_extras = {"expert_evidence": expert_entries}
@@ -1185,7 +1191,9 @@ class ExpertCouncilOrchestrator:
             draft_extras["logistics_arbitrage_report"] = logistics_dump
         if expert_entries:
             draft_extras["expert_evidence"] = expert_entries
-        draft_extras.setdefault("resolved_audit_trail", resolved_audit_trail)
+        draft_extras["question_answers"] = prior_extras.get("question_answers") or {}
+        draft_extras["resolved_audit_trail"] = list(resolved_audit_trail or [])
+        draft_extras.setdefault("resolved_questions", prior_extras.get("resolved_questions") or [])
         dossier_seed = {
             "forensic_report": forensic_dump or prior_forensic_report or {},
             "market_valuation_report": market_dump or prior_extras.get("market_valuation_report") or {},

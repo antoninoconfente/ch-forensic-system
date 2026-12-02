@@ -115,6 +115,7 @@ from utils.rfi_workflow import (
     case_awaiting_expert,
     clear_rfi_pause_from_metadata,
     expert_rfi_channel_visible,
+    mesa_auditoria_visible,
     resolve_rfi_workflow_state,
 )
 from utils.user_notify import notify_ai_error, notify_ai_errors
@@ -526,8 +527,13 @@ def _build_autosave_payload(
         "logistics_arbitrage_report": investigation.get("logistics_arbitrage_report")
         or draft_extras.get("logistics_arbitrage_report")
         or {},
-        "question_answers": {},
-        "resolved_questions": [],
+        "question_answers": dict(draft_extras.get("question_answers") or {}),
+        "resolved_questions": list(draft_extras.get("resolved_questions") or []),
+        "resolved_audit_trail": list(
+            investigation.get("resolved_audit_trail")
+            or draft_extras.get("resolved_audit_trail")
+            or []
+        ),
         "logistics_intelligence": {},
         "successful_queries": draft_extras.get("successful_queries") or [],
         "master_global_audit_trail": investigation.get("master_global_audit_trail")
@@ -2121,7 +2127,10 @@ def index_page():
             if expert_request_direct_question(rec).casefold() not in resolved_prompt_keys
         ]
         pending_q = [expert_request_direct_question(rec) for rec in pending_actionable if expert_request_direct_question(rec)]
-        rfi_channel_visible = expert_rfi_channel_visible(case_metadata)
+        rfi_channel_visible = mesa_auditoria_visible(
+            case_metadata,
+            question_answers=ficha.get("question_answers"),
+        )
         categorized = _deduplicate_and_Categorize_dictamen(dictamen_text)
         findings = executive_findings(dictamen_text)
 
@@ -2232,17 +2241,12 @@ def index_page():
                     if rfi_channel_visible:
                         historia_widgets: dict[str, object] = {}
                         historia_files: dict[str, tuple[str, bytes]] = {}
-                        edit_hist = ui.checkbox(
-                            "Editar historial archivado (avanzado)",
-                            value=bool(state.get("rfi_edit_historial")),
-                        ).classes("mb-2")
-                        edit_hist.bind_value(state, "rfi_edit_historial")
                         has_historial = render_resolved_requests_history(
                             discipline_ctx,
                             question_answers=ficha.get("question_answers") or {},
                             widgets_out=historia_widgets,
                             files_out=historia_files,
-                            allow_edit=bool(state.get("rfi_edit_historial")),
+                            allow_edit=True,
                         )
                         if pending_actionable:
                             ui.html(
@@ -2274,14 +2278,10 @@ def index_page():
                                     for i, q in enumerate(pending_q)
                                     if mesa_files_by_prompt.get(q)
                                 }
-                                historia_answers = (
-                                    {
-                                        q: (w.value or "")
-                                        for q, w in historia_widgets.items()
-                                    }
-                                    if state.get("rfi_edit_historial")
-                                    else {}
-                                )
+                                historia_answers = {
+                                    q: (w.value or "")
+                                    for q, w in historia_widgets.items()
+                                }
                                 updated = await run.io_bound(
                                     commit_ficha_answers,
                                     case_id,
@@ -2327,13 +2327,7 @@ def index_page():
                             channel_visible=True,
                         )
 
-                        if (
-                            can_save_expedient()
-                            and has_historial
-                            and not pending_actionable
-                            and historia_widgets
-                            and state.get("rfi_edit_historial")
-                        ):
+                        if can_save_expedient() and has_historial and historia_widgets:
                             hist_recalc_btn = ui.button(
                                 "Actualizar historial y Recalcular",
                                 on_click=None,
