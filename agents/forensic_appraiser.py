@@ -36,6 +36,7 @@ from agents.forensic_prompts import (
     FORENSIC_JSON_RESOLVED_FIELDS,
     FORENSIC_JSON_SERIAL_FIELDS,
     FORENSIC_EXPERT_REQUESTS_GOLDEN_RULE,
+    FORENSIC_PHYSICAL_PRECISION_DIRECTIVE,
     FORENSIC_RFI_DIRECTIVE,
     FORENSIC_STRICT_QUESTIONS_USE_DIRECTIVE,
     GLOBAL_AUDIT_TRAIL_DIRECTIVE,
@@ -448,7 +449,8 @@ class UniversalForensicAgent:
             f"{FORENSIC_EXPERT_REQUESTS_DYNAMIC_COUNT_DIRECTIVE}\n\n"
             "Eres perito forense universal CH. Aplica estrictamente el protocolo disciplinar entregado. "
             "No inventes categorías fuera de la taxonomía dada. Devuelve SOLO JSON ForensicReport con todos los campos, "
-            "incluyendo dimensions_mm (length, width, height, diameter en mm o null), "
+            "incluyendo peso_gramos (float o null), dimensions_mm (length, width, height, diameter en mm o null), "
+            "estimated_weight_or_volume (null si no verificado), "
             "new_protocol_insights solo si descubres criterios técnicos nuevos transferibles a futuros casos.\n\n"
             f"{SERIAL_DECODING_DIRECTIVE}\n\n"
             f"{FORENSIC_JSON_SERIAL_FIELDS}\n\n"
@@ -466,6 +468,7 @@ class UniversalForensicAgent:
             f"{FORENSIC_CATALOG_INFERENCE_DIRECTIVE}\n\n"
             f"{FORENSIC_PHYSICAL_RFI_ONLY_DIRECTIVE}\n\n"
             f"{FORENSIC_EXPERT_REQUESTS_GOLDEN_RULE}\n\n"
+            f"{FORENSIC_PHYSICAL_PRECISION_DIRECTIVE}\n\n"
             f"{FORENSIC_OPEN_ITEM_TYPE_DIRECTIVE}\n\n"
             f"{FORENSIC_RFI_DIRECTIVE}\n\n"
             f"{FORENSIC_JSON_EXPERT_REQUESTS}\n\n"

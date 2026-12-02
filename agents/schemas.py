@@ -480,15 +480,34 @@ class ForensicReport(BaseModel):
         ),
     )
     primary_materials: list[str] = Field(default_factory=list)
-    purity_or_grade: str = ""
-    estimated_weight_or_volume: str = ""
+    purity_or_grade: str | None = Field(
+        default=None,
+        description="Ley/pureza (texto). Null si indeterminado.",
+    )
+    peso_gramos: float | None = Field(
+        default=None,
+        description=(
+            "Peso en gramos solo si consta en báscula o notas verificadas. "
+            "Null si desconocido (usar expert_requests, no estimar visualmente)."
+        ),
+    )
+    estimated_weight_or_volume: str | None = Field(
+        default=None,
+        description=(
+            "Resumen legible de peso/volumen solo con dato verificado. "
+            "Null si falta báscula; no rellenar con estimaciones visuales."
+        ),
+    )
     has_factory_serial: bool = Field(
         default=False,
         description="True si la pieza muestra número de serie, referencia de fábrica o edición limitada legible",
     )
     serial_decoding: SerialDecoding | None = None
     key_attributes: dict[str, str] = Field(default_factory=dict)
-    dimensions_mm: DimensionsMm = Field(default_factory=DimensionsMm)
+    dimensions_mm: DimensionsMm | None = Field(
+        default=None,
+        description="Milímetros verificados. Null o campos null si no hay medición fiable.",
+    )
     authenticity_signals: list[str] = Field(default_factory=list)
     anomalies_detected: list[str] = Field(default_factory=list)
     new_protocol_insights: list[str] = Field(default_factory=list)
@@ -538,6 +557,34 @@ class ForensicReport(BaseModel):
     def missing_data(self) -> list[ExpertRequest]:
         """Alias legible roadmap 2.1: datos físicos bloqueantes (= expert_requests activos)."""
         return list(self.expert_requests or [])
+
+    @field_validator("purity_or_grade", "estimated_weight_or_volume", mode="before")
+    @classmethod
+    def allow_optional_text_fields(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text or text.casefold() in _VALUATION_NON_AMOUNT:
+            return None
+        return text
+
+    @field_validator("peso_gramos", mode="before")
+    @classmethod
+    def coerce_peso_gramos(cls, value: object) -> float | None:
+        return coerce_locale_decimal(value)
+
+    @field_validator("dimensions_mm", mode="before")
+    @classmethod
+    def coerce_dimensions_mm(cls, value: object) -> object:
+        if value is None or value == "":
+            return None
+        if isinstance(value, dict):
+            dm = dict(value)
+            for key in ("length", "width", "height", "diameter"):
+                if key in dm:
+                    dm[key] = coerce_locale_decimal(dm.get(key))
+            return dm
+        return value
 
     @field_validator("global_audit_trail", mode="before")
     @classmethod
@@ -657,8 +704,27 @@ class ForensicReport(BaseModel):
             if coerced_score is not None:
                 data["confidence_score"] = max(0, min(100, coerced_score))
 
+        if data.get("peso_gramos") is not None:
+            data["peso_gramos"] = coerce_locale_decimal(data.get("peso_gramos"))
+
+        ew = data.get("estimated_weight_or_volume")
+        if ew is not None and str(ew).strip().casefold() in (
+            "null",
+            "n/a",
+            "desconocido",
+            "estimado",
+            "sin datos",
+        ):
+            data["estimated_weight_or_volume"] = None
+        elif isinstance(ew, str) and ew.strip().casefold().startswith(("~", "aprox", "estim")):
+            low = ew.casefold()
+            if "báscula" not in low and "bascula" not in low and "verificado" not in low:
+                data["estimated_weight_or_volume"] = None
+
         dm = data.get("dimensions_mm")
-        if isinstance(dm, dict):
+        if dm is None or dm == "":
+            data["dimensions_mm"] = None
+        elif isinstance(dm, dict):
             for key in ("length", "width", "height", "diameter"):
                 if key in dm:
                     dm[key] = coerce_locale_decimal(dm.get(key))

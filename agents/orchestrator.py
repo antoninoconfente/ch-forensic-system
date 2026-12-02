@@ -502,12 +502,15 @@ def _forensic_serial_dictamen_appendix(report: ForensicReport) -> str:
 def _forensic_protocol_block(report: ForensicReport, rubric_version: int | None = None) -> str:
     dims = report.dimensions_mm
     dim_bits = []
-    for label, val in (
-        ("L", dims.length),
-        ("A", dims.width),
-        ("H", dims.height),
-        ("Ø", dims.diameter),
-    ):
+    dim_rows = ()
+    if dims is not None:
+        dim_rows = (
+            ("L", dims.length),
+            ("A", dims.width),
+            ("H", dims.height),
+            ("Ø", dims.diameter),
+        )
+    for label, val in dim_rows:
         if val is not None:
             dim_bits.append(f"{label}={val} mm")
     dim_line = ", ".join(dim_bits) if dim_bits else "Pendiente de cotas verificadas en mano"
@@ -523,7 +526,8 @@ def _forensic_protocol_block(report: ForensicReport, rubric_version: int | None 
         f"Categoría pericial: {report.category_name}\n"
         f"Materiales primarios: {materials}\n"
         f"Pureza / grado: {report.purity_or_grade or '—'}\n"
-        f"Peso / volumen estimado: {report.estimated_weight_or_volume or '—'}\n"
+        f"Peso verificado (g): {report.peso_gramos if report.peso_gramos is not None else '—'}\n"
+        f"Peso / volumen (texto): {report.estimated_weight_or_volume or '—'}\n"
         f"Cotas forenses: {dim_line}\n"
         f"Atributos clave:\n{attrs}\n"
         f"Señales de autenticidad:\n{signals}\n"
@@ -553,14 +557,17 @@ def _merge_cad_seed(report: ForensicReport) -> dict:
     """Semilla CAD compatible con ui/blueprints (cotas en mm, sin categorías fijas)."""
     cad: dict = {}
     dims = report.dimensions_mm
-    if dims.diameter is not None:
-        cad["cota_a_mm"] = str(dims.diameter)
-    if dims.width is not None:
-        cad["cota_b_mm"] = str(dims.width)
-    if dims.height is not None:
-        cad["cota_c_mm"] = str(dims.height)
-    if dims.length is not None:
-        cad["cota_d_mm"] = str(dims.length)
+    if report.peso_gramos is not None and "weight_g" not in cad:
+        cad["weight_g"] = str(report.peso_gramos)
+    if dims is not None:
+        if dims.diameter is not None:
+            cad["cota_a_mm"] = str(dims.diameter)
+        if dims.width is not None:
+            cad["cota_b_mm"] = str(dims.width)
+        if dims.height is not None:
+            cad["cota_c_mm"] = str(dims.height)
+        if dims.length is not None:
+            cad["cota_d_mm"] = str(dims.length)
 
     attrs = report.key_attributes or {}
     for key, value in attrs.items():

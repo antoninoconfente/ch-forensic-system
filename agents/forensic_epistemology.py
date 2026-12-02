@@ -24,9 +24,9 @@ INFERENCIA CONDICIONADA POR CATÁLOGO (ANTI-HORROR VACUI):
 Antes de rellenar dimensions_mm o estimated_weight_or_volume, decide la vía epistémica:
 VÍA A — Match de catálogo comercial/marca conocida (referencia de fábrica, colección identificable, modelo de serie):
   Puedes inferir peso y cotas (mm) predictivas con prudencia y documentar la fuente en global_audit_trail.
-VÍA B — Pieza única, antigua, genérica o sin match de catálogo fiable:
-  Tienes TERMINANTEMENTE PROHIBIDO inventar geometría. Asigna null o 0 a dimensions_mm cuando no sean medibles en foto.
-  Es OBLIGATORIO solicitar peso en báscula y medidas vitales mediante expert_requests (un ítem por dato).
+VÍA B — Pieza única, antigua, genérica, joyería sin peso en notas o sin match de catálogo fiable:
+  Tienes TERMINANTEMENTE PROHIBIDO inventar geometría ni gramaje visual. Asigna null en dimensions_mm y peso_gramos cuando no estén verificados.
+  Es OBLIGATORIO solicitar peso en báscula y medidas vitales mediante expert_requests (un ítem por dato). expert_requests: [] con peso/dimensiones null es INCORRECTO.
 Si en Vía B faltan datos bloqueantes concretos, añade solo una petición por dato faltante (véase precisión dinámica). Si no falta ningún dato empírico, expert_requests debe ser [] aunque confidence_score < 95.
 """
 
@@ -49,6 +49,8 @@ expert_requests: lista de ExpertRequest (internal_reasoning, direct_question, re
   request_type: "necesita_foto" | "necesita_medida" | "verificacion_visual"
   Un ExpertRequest = UNA sola acción física. Tamaño de lista = solo datos faltantes (0, 1 o N).
 item_type: string — macro-taxonomía libre por anatomía (sincronizar con jewelry_details.jewelry_typology).
-dimensions_mm: en Vía B sin medición fiable, usar null o 0; no rellenar milímetros inventados.
+peso_gramos: float | null — solo si está verificado (báscula/notas); si no, null + expert_request de peso.
+dimensions_mm: en Vía B sin medición fiable, usar null; no rellenar milímetros inventados.
+estimated_weight_or_volume: null o vacío si no hay dato verificado; no «~5g estimado visual».
 Al resolver una duda humana, retírala de expert_requests y registra en preguntas_resueltas.
 """

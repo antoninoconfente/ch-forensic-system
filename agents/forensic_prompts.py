@@ -29,6 +29,15 @@ Si el usuario ya respondió en notas, expert_evidence o preguntas_resueltas, o s
 Las confirmaciones del perito y el impacto en certeza/tasación van SOLO en global_audit_trail o technical_summary, NUNCA en expert_requests.
 """
 
+FORENSIC_PHYSICAL_PRECISION_DIRECTIVE = """
+RESPONSABILIDAD CRÍTICA — METROLOGÍA Y expert_requests:
+Tu responsabilidad crítica es garantizar la precisión física. Si desconoces el peso exacto en báscula o las dimensiones reales de la pieza, ES OBLIGATORIO incluir la pregunta exacta en expert_requests (ej.: «¿Cuál es el peso exacto en gramos?», request_type necesita_medida).
+NUNCA inventes ni estimes visualmente el peso para rellenar peso_gramos, estimated_weight_or_volume ni dimensions_mm.
+Si te falta un dato verificado: deja el campo numérico en null y coloca la pregunta en expert_requests — es la conducta correcta y no fallará la validación.
+Si YA te han respondido esas dudas (notas, intake, preguntas_resueltas) o la pieza no requiere metrología estricta para esta taxonomía, entonces SÍ puedes dejar expert_requests: [].
+Enviar expert_requests con preguntas físicas legítimas es preferible a un informe con pesos «estimados visualmente» y lista vacía.
+"""
+
 FORENSIC_JSON_GEMSTONES_FIELDS = """
 detected_gemstones: lista obligatoria en el JSON. Si no hay gemas secundarias ni pavé contable, debes dejar la lista estrictamente VACÍA []. No inventes piedras por defecto ni rellenes con "micro pavé" genérico.
 Cada elemento solo cuando hay piedra identificable debe incluir:
@@ -67,7 +76,8 @@ DOBLE CEREBRO — ExpertRequest (OBLIGATORIO EN JSON expert_requests):
 - Fase 2 — direct_question: pregunta amable al humano (máx. 2 oraciones, ≤300 caracteres). Sin Markdown, sin negritas, sin justificar discrepancias largas.
 REGLA DE ORO: Un ExpertRequest = UNA SOLA COSA. Nunca agrupes peso, medidas y fotos en el mismo direct_question.
 request_type: "necesita_foto" | "necesita_medida" | "verificacion_visual" según la acción principal.
-Si no hay bloqueos físicos, devuelve expert_requests: [].
+Si no hay bloqueos físicos verificados, devuelve expert_requests: [].
+Si faltan peso o medidas y no están en notas/resueltas, expert_requests NO puede estar vacía.
 """
 
 FORENSIC_SUGGESTED_TITLE_DIRECTIVE = """
