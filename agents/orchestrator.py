@@ -51,6 +51,15 @@ from utils.markdown_format import renumber_markdown_headers
 from utils.user_notify import notify_ai_error
 from src.research.ai_agent import LocalAIAgent
 
+# FinOps / QA: bypass temporal de agentes aún no productivos (revertir → False).
+BYPASS_INACTIVE_AGENTS = True
+
+_DICTAMEN_INTEGRADO_BYPASS_PLACEHOLDER = (
+    "## Dictamen integrado (bypass temporal)\n\n"
+    "_Buyer Search y narrativa MoE legada suspendidas por FinOps. "
+    "Peritaje forense y tasación de mercado permanecen activos._\n"
+)
+
 
 def _prior_resolved_entries(prior: dict | ForensicReport | None) -> list[ResolvedRequest]:
     entries: list[ResolvedRequest] = []
@@ -1098,17 +1107,23 @@ class ExpertCouncilOrchestrator:
                 enriched_notes = f"{enriched_notes}\n\n[CONTEXTO WEB DE MERCADO]\n{web_context}"
 
         _council_log("[CONSEJO 3/3] Logística, aduanas y arbitraje internacional")
-        try:
-            logistics_model = self.logistics_agent.analyze(
-                parsed_forensic,
-                market_report,
-                object_description,
-                context_notes,
-                case_id,
+        if BYPASS_INACTIVE_AGENTS:
+            _council_log(
+                "[CONSEJO 3/3] Logística y aduanas · [DORMIDO/BYPASS TEMPORAL FinOps]"
             )
-        except Exception as exc:
-            _record_ai_failure(ai_connection_errors, "Agente logístico", exc)
             logistics_model = None
+        else:
+            try:
+                logistics_model = self.logistics_agent.analyze(
+                    parsed_forensic,
+                    market_report,
+                    object_description,
+                    context_notes,
+                    case_id,
+                )
+            except Exception as exc:
+                _record_ai_failure(ai_connection_errors, "Agente logístico", exc)
+                logistics_model = None
         logistics_report = logistics_model
         if prior_extras.get("logistics_arbitrage_report"):
             logistics_report = merge_logistics_audit_trail(
@@ -1117,20 +1132,24 @@ class ExpertCouncilOrchestrator:
         enriched_notes = f"{enriched_notes}\n\n{_logistics_intelligence_block(logistics_report)}"
 
         _council_log("[MoE] Dictamen integrado · tasación y Buyer Search (agente legado)")
-        try:
-            dictamen_text = agent.analyze_evidence(
-                object_description=object_description,
-                context_notes=enriched_notes,
-                image_paths=paths,
-                case_id=case_id,
-                persist_case=False,
-            )
-        except GeminiAPIError as exc:
-            _record_ai_failure(ai_connection_errors, "Dictamen integrado (Gemini)", exc)
-            dictamen_text = f"[ERR_L3_GEMINI_INFERENCE_FAILED]: {exc}"
-        except Exception as exc:
-            _record_ai_failure(ai_connection_errors, "Dictamen integrado", exc)
-            dictamen_text = f"[ERR_L3_GEMINI_INFERENCE_FAILED]: {exc}"
+        if BYPASS_INACTIVE_AGENTS:
+            _council_log("[MoE] Dictamen integrado · [DORMIDO/BYPASS TEMPORAL FinOps]")
+            dictamen_text = _DICTAMEN_INTEGRADO_BYPASS_PLACEHOLDER
+        else:
+            try:
+                dictamen_text = agent.analyze_evidence(
+                    object_description=object_description,
+                    context_notes=enriched_notes,
+                    image_paths=paths,
+                    case_id=case_id,
+                    persist_case=False,
+                )
+            except GeminiAPIError as exc:
+                _record_ai_failure(ai_connection_errors, "Dictamen integrado (Gemini)", exc)
+                dictamen_text = f"[ERR_L3_GEMINI_INFERENCE_FAILED]: {exc}"
+            except Exception as exc:
+                _record_ai_failure(ai_connection_errors, "Dictamen integrado", exc)
+                dictamen_text = f"[ERR_L3_GEMINI_INFERENCE_FAILED]: {exc}"
         if str(dictamen_text or "").startswith("[ERR"):
             notify_ai_error(str(dictamen_text))
             if str(dictamen_text) not in ai_connection_errors:
