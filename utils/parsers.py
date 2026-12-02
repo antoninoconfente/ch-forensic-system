@@ -621,7 +621,7 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
     Si no hay expert_requests JSON, usa extracto legado del dictamen sin internal_reasoning.
     """
     meta = metadata or {}
-    forensic = meta.get("forensic_report") or {}
+    forensic = meta.get("forensic_report") if isinstance(meta.get("forensic_report"), dict) else {}
     answers = meta.get("question_answers") or {}
     resolved_prompts = {
         str(r.get("pregunta_original") or "").strip()
@@ -635,6 +635,13 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
     for item in forensic_expert_requests_from_dict(forensic):
         if isinstance(item, dict) and item.get("is_resolved"):
             continue
+        if isinstance(item, dict) and not str(
+            item.get("internal_reasoning") or ""
+        ).strip():
+            item = {
+                **item,
+                "internal_reasoning": "Dato físico requerido para cierre pericial.",
+            }
         view = normalize_actionable_request(item)
         if not view:
             try:

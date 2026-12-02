@@ -21,9 +21,18 @@ def should_pause_for_forensic_rfi(metadata: dict, *, alerts_text: str = "") -> b
 
 
 def case_awaiting_expert(metadata: dict | None) -> bool:
-    """True solo si hay peticiones RFI reales sin resolver (ignora flags obsoletos en BD)."""
+    """True si hay expert_requests pendientes o el orquestador dejó AWAITING_EXPERT."""
     meta = dict(metadata or {})
     meta.pop("pending_rfi", None)
+    ws = str(meta.get("workflow_state") or "").upper()
+    st = str(meta.get("status") or "").lower()
+    if ws == WORKFLOW_AWAITING_EXPERT or st == "awaiting_expert":
+        if should_pause_for_forensic_rfi(meta, alerts_text=str(meta.get("dictamen_text") or "")):
+            return True
+        from agents.schemas import forensic_expert_requests_from_dict
+
+        if forensic_expert_requests_from_dict(meta.get("forensic_report") or {}):
+            return True
     dictamen = str(meta.get("dictamen_text") or "")
     return should_pause_for_forensic_rfi(meta, alerts_text=dictamen)
 

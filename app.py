@@ -465,11 +465,19 @@ def _case_needs_archive(case_id: str, metadata: dict | None = None) -> bool:
 def _preserve_draft_status_on_update(stored: dict, case_id: str) -> None:
     """Evita que un recálculo parcial promueva el expediente a 'active' por accidente."""
     current = str(stored.get("status") or "").lower()
+    ws = str(stored.get("workflow_state") or "").upper()
+    if current == "awaiting_expert" or ws == "AWAITING_EXPERT":
+        stored["status"] = "awaiting_expert"
+        stored["workflow_state"] = "AWAITING_EXPERT"
+        return
     if current in _FORMAL_ARCHIVE_STATUSES or current == "dictaminado":
         return
     row = get_case(case_id) if case_id else None
     db_status = str(row.status if row else current or "draft").lower()
     if db_status == "dictaminado":
+        return
+    if db_status == "awaiting_expert":
+        stored["status"] = "awaiting_expert"
         return
     if db_status == "draft" or current == "draft" or not row:
         stored["status"] = "draft"
@@ -555,7 +563,22 @@ def _build_autosave_payload(
         payload["workflow_state"] = "ERROR"
     elif investigation.get("rfi_paused"):
         payload["status"] = "awaiting_expert"
-        payload["workflow_state"] = draft_extras.get("workflow_state") or "AWAITING_EXPERT"
+        payload["workflow_state"] = (
+            investigation.get("workflow_state")
+            or draft_extras.get("workflow_state")
+            or "AWAITING_EXPERT"
+        )
+        forensic = dict(payload.get("forensic_report") or {})
+        top_forensic = investigation.get("forensic_report") or draft_extras.get("forensic_report") or {}
+        if isinstance(top_forensic, dict):
+            merged = {**forensic, **top_forensic}
+            reqs = merged.get("expert_requests") or []
+            if not reqs:
+                from agents.schemas import forensic_expert_requests_from_dict
+
+                reqs = forensic_expert_requests_from_dict(top_forensic)
+            merged["expert_requests"] = list(reqs) if isinstance(reqs, list) else []
+            payload["forensic_report"] = merged
     elif str(suggested or "").lower() == "dictaminado" or str(payload.get("status") or "").lower() == "dictaminado":
         payload["status"] = "dictaminado"
         payload["workflow_state"] = (
@@ -698,9 +721,12 @@ def persist_cloud_case(
         url = _public_evidence_url(case_id, source, index)
         if url:
             evidences.append(Evidence(case_id=case_id, storage_path=url, is_main=index == 0))
+    resolved_status = status or meta.get("status") or "active"
+    if str(meta.get("workflow_state") or "").upper() == "AWAITING_EXPERT":
+        resolved_status = "awaiting_expert"
     case = Case(
         id=case_id,
-        status=status or meta.get("status") or "active",
+        status=resolved_status,
         custom_brand=(meta.get("custom_brand") or None),
         custom_title=(meta.get("custom_title") or None),
         object_description=meta.get("object_description") or "",

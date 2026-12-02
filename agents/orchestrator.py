@@ -17,6 +17,7 @@ from agents.schemas import (
     ResolvedRequest,
     coerce_llm_valuation_amount,
     deduplicate_forensic_expert_requests,
+    expert_request_direct_question,
     format_valuation_amount,
     format_valuation_band,
     infer_parent_domain,
@@ -207,7 +208,7 @@ def _resolve_expedient_title(report: ForensicReport, *, fallback: str = "") -> s
 
 
 def _forensic_report_dict(report: ForensicReport) -> dict:
-    data = report.model_dump()
+    data = report.model_dump(mode="json")
     if not data.get("parent_domain"):
         try:
             from database.client import get_domain_rubric
@@ -220,6 +221,40 @@ def _forensic_report_dict(report: ForensicReport) -> dict:
         except Exception:
             data["parent_domain"] = infer_parent_domain(report.taxonomy_key)
     return data
+
+
+def _sync_forensic_expert_requests_for_storage(
+    forensic_dump: dict,
+    parsed_forensic: ForensicReport,
+    pending_views: list[dict],
+) -> dict:
+    """Garantiza expert_requests serializables en dossier/BD (Mesa de Auditoría)."""
+    forensic = dict(forensic_dump or {})
+    stored_reqs: list[dict] = []
+    for req in parsed_forensic.expert_requests or []:
+        if hasattr(req, "model_dump"):
+            stored_reqs.append(req.model_dump(mode="json"))
+        elif isinstance(req, dict):
+            stored_reqs.append(dict(req))
+    if not stored_reqs and pending_views:
+        for row in pending_views:
+            prompt = expert_request_direct_question(row)
+            if not prompt:
+                continue
+            stored_reqs.append(
+                {
+                    "internal_reasoning": str(
+                        row.get("internal_reasoning")
+                        or "Dato físico requerido para cierre pericial."
+                    ).strip(),
+                    "direct_question": prompt,
+                    "request_type": str(row.get("request_type") or "verificacion_visual"),
+                    "is_resolved": False,
+                    "evidence_urls": list(row.get("evidence_urls") or []),
+                }
+            )
+    forensic["expert_requests"] = stored_reqs
+    return forensic
 
 
 def _council_log(step: str) -> None:
@@ -286,12 +321,19 @@ def _orchestrator_halt_for_rfi(
 ) -> dict:
     """Único HALT RFI: sin tasador ni logística; persistencia y AWAITING_EXPERT."""
     forensic_dump = _forensic_report_dict(parsed_forensic)
+    forensic_dump = _sync_forensic_expert_requests_for_storage(
+        forensic_dump,
+        parsed_forensic,
+        pending_rfi_requests,
+    )
     dictamen_text = build_rfi_pause_dictamen(
         pending_rfi_requests,
         technical_summary=parsed_forensic.technical_summary or "",
     )
     dictamen_text = _append_forensic_dictamen(dictamen_text, parsed_forensic)
     dictamen_text = renumber_markdown_headers(dictamen_text)
+    expert_request_count = len(forensic_dump.get("expert_requests") or [])
+    _council_log(f"[RFI] Persistiendo forense parcial con {expert_request_count} expert_request(s)")
     draft_extras: dict = {
         "domain_taxonomy": parsed_forensic.taxonomy_key,
         "forensic_report": forensic_dump,
