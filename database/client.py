@@ -446,9 +446,17 @@ def persist_orchestration_checkpoint(
             "master_global_audit_trail",
             "workflow_state",
             "successful_queries",
+            "resolved_audit_trail",
         ):
             if key in meta:
                 dossier[key] = meta.get(key)
+        if "resolved_audit_trail" in meta or dossier.get("resolved_audit_trail"):
+            from utils.resolved_audit_trail import merge_resolved_audit_trail
+
+            dossier["resolved_audit_trail"] = merge_resolved_audit_trail(
+                dossier.get("resolved_audit_trail"),
+                meta.get("resolved_audit_trail"),
+            )
         raw["_dossier"] = dossier
         records[0].raw_json = raw
         session.commit()
@@ -522,6 +530,7 @@ def _expedient_metadata_from_case(case: Case | None) -> dict:
         "market_valuation_high": dossier.get("market_valuation_high"),
         "min_price": dossier.get("min_price"),
         "max_price": dossier.get("max_price"),
+        "resolved_audit_trail": dossier.get("resolved_audit_trail") or [],
     }
 
 

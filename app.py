@@ -655,6 +655,7 @@ def _metadata_from_case(case: Case) -> dict:
         "market_valuation_high": dossier.get("market_valuation_high"),
         "min_price": dossier.get("min_price"),
         "max_price": dossier.get("max_price"),
+        "resolved_audit_trail": dossier.get("resolved_audit_trail") or [],
     }
 
 
@@ -711,8 +712,20 @@ def persist_cloud_case(
         "market_valuation_high": meta.get("market_valuation_high"),
         "min_price": meta.get("min_price"),
         "max_price": meta.get("max_price"),
+        "resolved_audit_trail": meta.get("resolved_audit_trail") or [],
     }
     columns = _gemology_columns(gem_block)
+    try:
+        from database.client import get_case_expedient_metadata
+        from utils.resolved_audit_trail import merge_resolved_audit_trail, bootstrap_resolved_audit_trail
+
+        prior = get_case_expedient_metadata(case_id) if case_id else {}
+        raw_json["_dossier"]["resolved_audit_trail"] = merge_resolved_audit_trail(
+            bootstrap_resolved_audit_trail(prior),
+            meta.get("resolved_audit_trail"),
+        )
+    except Exception:
+        raw_json["_dossier"]["resolved_audit_trail"] = list(meta.get("resolved_audit_trail") or [])
     sources = list(image_sources if image_sources is not None else meta.get("evidence_urls") or [])
     if not sources and meta.get("image_path"):
         sources = [meta["image_path"]]
@@ -1057,6 +1070,11 @@ def commit_ficha_answers(
         with open(destination, "wb") as handle:
             handle.write(content)
         new_locals.append(destination)
+        q_clean = str(q_key or "").strip()
+        if q_clean:
+            evidence_paths_by_prompt.setdefault(q_clean, [])
+            if destination not in evidence_paths_by_prompt[q_clean]:
+                evidence_paths_by_prompt[q_clean].append(destination)
     for index, question in enumerate(pending_questions):
         answer = answers_by_index.get(index, "")
         answer = answer.strip() if isinstance(answer, str) else ""
@@ -1092,6 +1110,20 @@ def commit_ficha_answers(
     stored["intake_notes"] = updated_state["intake_notes"]
     stored["question_answers"] = updated_state["question_answers"]
     stored["context_notes"] = updated_state["intake_notes"]
+    from utils.resolved_audit_trail import (
+        append_mesa_resolutions_to_audit_trail,
+        bootstrap_resolved_audit_trail,
+        merge_resolved_audit_trail,
+    )
+
+    stored["resolved_audit_trail"] = append_mesa_resolutions_to_audit_trail(
+        bootstrap_resolved_audit_trail(stored),
+        pending_questions=pending_questions,
+        answers_by_index=answers_by_index,
+        evidence_paths_by_prompt=evidence_paths_by_prompt,
+        resolved_edits=resolved_edits,
+        resolved_files=resolved_files,
+    )
     allow_net = case_id not in _DRAFT_CASES
     images = _analysis_image_paths(case_id, stored.get("evidence_urls") or [], allow_network=allow_net)
     images.extend(new_locals)
@@ -1120,6 +1152,7 @@ def commit_ficha_answers(
             "expert_evidence": stored.get("expert_evidence") or [],
             "question_answers": stored.get("question_answers") or {},
             "resolved_questions": stored.get("resolved_questions") or [],
+            "resolved_audit_trail": stored.get("resolved_audit_trail") or [],
             "status": stored.get("status"),
         },
     )
@@ -1154,6 +1187,10 @@ def commit_ficha_answers(
         stored["domain_taxonomy"] = extras["domain_taxonomy"]
     if extras.get("expert_evidence") is not None:
         stored["expert_evidence"] = extras.get("expert_evidence") or stored.get("expert_evidence") or []
+    stored["resolved_audit_trail"] = merge_resolved_audit_trail(
+        stored.get("resolved_audit_trail"),
+        investigation.get("resolved_audit_trail") or extras.get("resolved_audit_trail"),
+    )
     from utils.expedient_workflow import apply_expedient_state_transition
 
     stored = resolve_rfi_workflow_state(
@@ -2070,12 +2107,14 @@ def index_page():
 
         det_alerts, _ = parse_dictamen_sections(dictamen_text)
         pending_actionable = pending_actionable_requests(case_metadata, det_alerts)
-        forensic_meta = case_metadata.get("forensic_report") if isinstance(case_metadata.get("forensic_report"), dict) else {}
-        resolved_prompt_keys = {
-            str(r.get("pregunta_original") or "").strip().casefold()
-            for r in (forensic_meta.get("preguntas_resueltas") or [])
-            if isinstance(r, dict) and str(r.get("pregunta_original") or "").strip()
-        }
+        from utils.resolved_audit_trail import (
+            bootstrap_resolved_audit_trail,
+            resolved_prompt_keys_from_trail,
+        )
+
+        resolved_prompt_keys = resolved_prompt_keys_from_trail(
+            bootstrap_resolved_audit_trail(case_metadata)
+        )
         pending_actionable = [
             rec
             for rec in pending_actionable

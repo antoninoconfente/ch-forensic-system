@@ -213,6 +213,7 @@ def _materialize_forensic_for_storage(
     report: ForensicReport,
     *,
     prior_forensic: dict | ForensicReport | None = None,
+    resolved_audit_trail: list | None = None,
 ) -> dict:
     """Serializa forense sobrescribiendo expert_requests (sin fantasmas)."""
     merged = report
@@ -222,7 +223,9 @@ def _materialize_forensic_for_storage(
     merged = prune_expert_requests_against_resolved(merged)
     data = _forensic_report_dict(merged)
     data["expert_requests"] = list(data.get("expert_requests") or [])
-    data["preguntas_resueltas"] = list(data.get("preguntas_resueltas") or [])
+    # El historial humano vive en resolved_audit_trail (metadatos), no en el informe forense.
+    _ = resolved_audit_trail  # conservado en pipeline_meta / draft_extras
+    data["preguntas_resueltas"] = []
     return data
 
 
@@ -339,7 +342,13 @@ def _orchestrator_halt_for_rfi(
     ai_connection_errors: list[str],
 ) -> dict:
     """Único HALT RFI: sin tasador ni logística; persistencia y AWAITING_EXPERT."""
-    forensic_dump = _materialize_forensic_for_storage(parsed_forensic)
+    from utils.resolved_audit_trail import bootstrap_resolved_audit_trail
+
+    audit_trail = bootstrap_resolved_audit_trail(prior_extras)
+    forensic_dump = _materialize_forensic_for_storage(
+        parsed_forensic,
+        resolved_audit_trail=audit_trail,
+    )
     forensic_dump = _sync_forensic_expert_requests_for_storage(
         forensic_dump,
         parsed_forensic,
@@ -363,10 +372,12 @@ def _orchestrator_halt_for_rfi(
         "expert_evidence": expert_entries,
         "workflow_state": WORKFLOW_AWAITING_EXPERT,
         "suggested_status": "awaiting_expert",
+        "resolved_audit_trail": audit_trail,
     }
     pipeline_meta = apply_rfi_pause_to_metadata(
         {
             **prior_extras,
+            "resolved_audit_trail": audit_trail,
             "forensic_report": forensic_dump,
             "expert_evidence": expert_entries,
             "question_answers": prior_extras.get("question_answers") or {},
@@ -414,6 +425,7 @@ def _orchestrator_halt_for_rfi(
         "ai_connection_errors": ai_connection_errors,
         "rfi_paused": True,
         "orchestrator_halt": "RFI",
+        "resolved_audit_trail": audit_trail,
     }
 
 
@@ -889,6 +901,10 @@ class ExpertCouncilOrchestrator:
             }
 
         prior_extras = _merge_expedient_metadata(case_id, prior_case_extras)
+        from utils.resolved_audit_trail import bootstrap_resolved_audit_trail
+
+        resolved_audit_trail = bootstrap_resolved_audit_trail(prior_extras)
+        prior_extras["resolved_audit_trail"] = resolved_audit_trail
 
         rag_gallery_precedents: list[dict] = []
         # RAG: antes de expert_requests, estados de workflow y llamadas a agentes.
@@ -941,6 +957,7 @@ class ExpertCouncilOrchestrator:
             resolved_block = build_resolved_requests_context_block(
                 prior_forensic_report if isinstance(prior_forensic_report, dict) else None,
                 prior_extras.get("question_answers"),
+                audit_trail=resolved_audit_trail,
             )
             if resolved_block:
                 context_notes = f"{resolved_block}\n\n{context_notes}"
@@ -1015,7 +1032,10 @@ class ExpertCouncilOrchestrator:
         pending_rfi_requests: list[dict] = []
         if parsed_forensic is not None:
             probe_meta = {
-                "forensic_report": _materialize_forensic_for_storage(parsed_forensic),
+                "forensic_report": _materialize_forensic_for_storage(
+                    parsed_forensic,
+                    resolved_audit_trail=resolved_audit_trail,
+                ),
                 "question_answers": prior_extras.get("question_answers") or {},
             }
             pending_rfi_requests = pending_actionable_requests(probe_meta, "")
@@ -1116,7 +1136,10 @@ class ExpertCouncilOrchestrator:
             parsed_forensic = merge_forensic_historical_fields(prior_forensic_report, parsed_forensic)
 
         if parsed_forensic is not None:
-            forensic_dump = _materialize_forensic_for_storage(parsed_forensic)
+            forensic_dump = _materialize_forensic_for_storage(
+                parsed_forensic,
+                resolved_audit_trail=resolved_audit_trail,
+            )
         elif forensic_report is not None:
             try:
                 if hasattr(forensic_report, "model_dump"):
@@ -1143,12 +1166,16 @@ class ExpertCouncilOrchestrator:
         if parsed_forensic is not None:
             draft_extras = {
                 "domain_taxonomy": parsed_forensic.taxonomy_key,
-                "forensic_report": _materialize_forensic_for_storage(parsed_forensic),
+                "forensic_report": _materialize_forensic_for_storage(
+                    parsed_forensic,
+                    resolved_audit_trail=resolved_audit_trail,
+                ),
                 "cad_blueprint": _merge_cad_seed(parsed_forensic),
                 "object_description_hint": parsed_forensic.category_name,
                 "custom_title": expedient_custom_title,
                 "successful_queries": successful_queries,
                 "expert_evidence": expert_entries,
+                "resolved_audit_trail": resolved_audit_trail,
             }
         elif expert_entries:
             draft_extras = {"expert_evidence": expert_entries}
@@ -1158,6 +1185,7 @@ class ExpertCouncilOrchestrator:
             draft_extras["logistics_arbitrage_report"] = logistics_dump
         if expert_entries:
             draft_extras["expert_evidence"] = expert_entries
+        draft_extras.setdefault("resolved_audit_trail", resolved_audit_trail)
         dossier_seed = {
             "forensic_report": forensic_dump or prior_forensic_report or {},
             "market_valuation_report": market_dump or prior_extras.get("market_valuation_report") or {},
@@ -1182,6 +1210,7 @@ class ExpertCouncilOrchestrator:
             "domain_taxonomy": draft_extras.get("domain_taxonomy") or "",
             "question_answers": prior_extras.get("question_answers") or {},
             "resolved_questions": prior_extras.get("resolved_questions") or [],
+            "resolved_audit_trail": resolved_audit_trail,
             "status": prior_extras.get("status") or "draft",
         }
         pipeline_meta = apply_expedient_state_transition(pipeline_meta, dictamen_text)
@@ -1222,6 +1251,7 @@ class ExpertCouncilOrchestrator:
             "max_price": banner_projection.get("max_price") or draft_extras.get("max_price"),
             "master_global_audit_trail": draft_extras.get("master_global_audit_trail"),
             "global_audit_trail": draft_extras.get("global_audit_trail"),
+            "resolved_audit_trail": resolved_audit_trail,
             "ai_connection_errors": ai_connection_errors,
         }
 

@@ -585,9 +585,16 @@ def render_resolved_requests_history(
     allow_edit: bool = False,
 ) -> bool:
     """Historial de preguntas resueltas (solo lectura salvo allow_edit explícito)."""
-    forensic = case_data.get("forensic_report") if isinstance(case_data.get("forensic_report"), dict) else {}
-    raw = forensic.get("preguntas_resueltas") or []
-    items = [r for r in raw if isinstance(r, dict) and str(r.get("pregunta_original") or "").strip()]
+    from utils.resolved_audit_trail import bootstrap_resolved_audit_trail, normalize_resolved_audit_entry
+
+    trail = bootstrap_resolved_audit_trail(case_data)
+    items = [
+        e
+        for e in (
+            normalize_resolved_audit_entry(r if isinstance(r, dict) else None) for r in trail
+        )
+        if e
+    ]
     if not items:
         return False
 
@@ -645,10 +652,19 @@ def render_resolved_requests_history(
                     )
                     ev_urls = entry.get("evidence_urls") or []
                     if ev_urls:
-                        ui.html(
-                            f"<p class='m-0 text-[11px] text-[#625E57]'>"
-                            f"Evidencias: {len(ev_urls)} archivo(s) en expediente</p>"
-                        )
+                        with ui.row().classes("w-full flex-wrap gap-2 mt-1"):
+                            for ev in ev_urls:
+                                path = str(ev or "").strip()
+                                if not path:
+                                    continue
+                                if os.path.exists(path):
+                                    ui.image(path).classes(
+                                        "w-20 h-20 object-cover border border-[#E5E0D6]"
+                                    )
+                                else:
+                                    ui.html(
+                                        f"<span class='micro-coord'>{html.escape(os.path.basename(path))}</span>"
+                                    )
 
     return True
 

@@ -106,9 +106,12 @@ def resolve_rfi_workflow_state(
 def build_resolved_requests_context_block(
     prior_forensic: dict | None,
     question_answers: dict | None = None,
+    *,
+    audit_trail: list | None = None,
 ) -> str:
     """Contexto para re-peritaje: datos ya resueltos en Mesa (no re-preguntar)."""
     from utils.parsers import _answer_text_present, _is_substantive_answer
+    from utils.resolved_audit_trail import bootstrap_resolved_audit_trail, normalize_resolved_audit_entry
 
     prior = dict(prior_forensic or {})
     qa = dict(question_answers or {})
@@ -118,6 +121,22 @@ def build_resolved_requests_context_block(
         "Si con esto puedes cerrar el peritaje físico, devuelve expert_requests: [].",
     ]
     seen: set[str] = set()
+    trail_source = list(audit_trail or [])
+    if not trail_source:
+        trail_source = bootstrap_resolved_audit_trail(
+            {"forensic_report": prior, "resolved_audit_trail": audit_trail}
+        )
+    for row in trail_source:
+        entry = normalize_resolved_audit_entry(row if isinstance(row, dict) else None)
+        if not entry:
+            continue
+        q = entry["pregunta_original"]
+        a = entry.get("respuesta_usuario") or ""
+        if not q or q.casefold() in seen:
+            continue
+        seen.add(q.casefold())
+        if a:
+            lines.append(f"- {q} → {a}")
     for row in prior.get("preguntas_resueltas") or []:
         if not isinstance(row, dict):
             continue
