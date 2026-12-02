@@ -8,14 +8,35 @@ from typing import Any
 
 from agents.schemas import coerce_llm_valuation_amount, format_valuation_band
 from database.client import (
+    build_rag_fingerprint_from_intake,
+    collect_expedient_evidence_paths,
     compose_rag_intake_query_text,
     generate_text_embedding,
+    search_historical_precedents,
     search_similar_historical_case,
 )
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
 from utils.expedient_workflow import apply_expedient_state_transition
 from utils.markdown_format import renumber_markdown_headers
 from utils.rfi_workflow import WORKFLOW_COMPLETED
+
+def _resolve_precedent_min_score(explicit: float | None = None) -> float:
+    if explicit is not None:
+        return float(explicit)
+    try:
+        return float(os.getenv("RAG_PRECEDENT_MIN_SCORE", "0.72"))
+    except (TypeError, ValueError):
+        return 0.72
+
+
+def _resolve_precedent_top_k(explicit: int | None = None) -> int:
+    if explicit is not None:
+        return max(1, int(explicit))
+    try:
+        return max(1, int(os.getenv("RAG_PRECEDENT_TOP_K", "3")))
+    except (TypeError, ValueError):
+        return 3
+
 
 def _resolve_similarity_threshold(explicit: float | None) -> float:
     if explicit is not None:
@@ -78,6 +99,139 @@ def compose_intercept_query_text(
     )
 
 
+def _query_evidence_paths(evidencia_imagen_url: str, expedient_meta: dict | None) -> list[str]:
+    paths: list[str] = []
+    main = str(evidencia_imagen_url or "").strip()
+    if main:
+        paths.append(main)
+    for p in collect_expedient_evidence_paths(expedient_meta):
+        if p and p not in paths:
+            paths.append(p)
+    return paths
+
+
+def build_gallery_precedents_context_block(precedents: list[dict] | None) -> str:
+    """Contexto legible para agentes (memoria activa Top-K)."""
+    rows = [p for p in (precedents or []) if isinstance(p, dict) and p.get("case_id")]
+    if not rows:
+        return ""
+    lines = [
+        "MEMORIA DE PRECEDENTES — GALERÍA CH (pgvector)",
+        "Usa estos expedientes históricos como anclas de identidad, punzones y patrones; "
+        "no copies el dictamen si la pieza actual difiere.",
+    ]
+    for idx, row in enumerate(rows, start=1):
+        cid = str(row.get("case_id") or "")
+        sim = float(row.get("similarity") or 0.0)
+        title = str(row.get("custom_title") or row.get("title") or cid).strip()
+        brand = str(row.get("custom_brand") or row.get("brand") or "").strip()
+        tech = str(row.get("technical_summary") or row.get("summary_text") or "").strip()
+        header = f"{idx}. case_id={cid} · similitud={sim:.4f}"
+        if brand:
+            header += f" · marca={brand}"
+        if title:
+            header += f" · título={title}"
+        lines.append(header)
+        if tech:
+            lines.append(f"   Resumen: {tech[:520]}")
+    return "\n".join(lines)
+
+
+def run_rag_intercept(
+    evidencia_texto: str,
+    evidencia_imagen_url: str,
+    *,
+    object_description: str = "",
+    exclude_case_id: str | None = None,
+    similarity_threshold: float | None = None,
+    precedent_min_score: float | None = None,
+    precedent_top_k: int | None = None,
+    expedient_meta: dict | None = None,
+) -> dict[str, Any]:
+    """
+    Capa 1: precedentes Top-K en contexto.
+    Capa 2: bypass estricto solo si identidad/evidencia lo permiten.
+    """
+    threshold = _resolve_similarity_threshold(similarity_threshold)
+    min_score = _resolve_precedent_min_score(precedent_min_score)
+    top_k = _resolve_precedent_top_k(precedent_top_k)
+    meta = dict(expedient_meta or {})
+    empty: dict[str, Any] = {"precedents": [], "bypass_match": None, "query_text": ""}
+
+    query_text = compose_intercept_query_text(
+        evidencia_texto,
+        evidencia_imagen_url=evidencia_imagen_url,
+        object_description=object_description,
+        expedient_meta=meta,
+    )
+    empty["query_text"] = query_text
+    if len(query_text.strip()) < 10:
+        print(
+            f"[RAG] top_score=None candidate=None threshold={threshold:.4f} "
+            f"motivo=query_intake_demasiado_corta ({len(query_text.strip())} chars, min 10)",
+            flush=True,
+        )
+        return empty
+
+    vector = generate_text_embedding(query_text)
+    if not vector:
+        print(
+            f"[RAG] top_score=None candidate=None threshold={threshold:.4f} motivo=embedding_no_generado",
+            flush=True,
+        )
+        return empty
+
+    combined_context = (evidencia_texto or "").strip()
+    if meta.get("context_notes") and str(meta.get("context_notes")).strip() not in combined_context:
+        combined_context = f"{meta.get('context_notes')}\n\n{combined_context}".strip()
+    query_fp = build_rag_fingerprint_from_intake(
+        meta,
+        object_description=object_description or str(meta.get("object_description") or ""),
+        intake_notes=str(meta.get("intake_notes") or ""),
+        context_notes=combined_context,
+        custom_title=str(meta.get("custom_title") or ""),
+    )
+    evidence_paths = _query_evidence_paths(evidencia_imagen_url, meta)
+
+    print(
+        f"[RAG INTERCEPTOR] Consulta vectorizada ({len(query_text)} chars) · "
+        f"umbral_bypass={threshold:.4f} · precedentes>={min_score:.2f} top_k={top_k}",
+        flush=True,
+    )
+    precedents = search_historical_precedents(
+        vector,
+        limit=top_k,
+        min_score=min_score,
+        exclude_case_id=exclude_case_id,
+    )
+    bypass_match = search_similar_historical_case(
+        vector,
+        threshold=threshold,
+        exclude_case_id=exclude_case_id,
+        query_fingerprint=query_fp,
+        query_evidence_paths=evidence_paths,
+    )
+    if bypass_match:
+        print(
+            f"[RAG INTERCEPTOR] Bypass estricto · case_id={bypass_match.get('case_id')} "
+            f"top_score={float(bypass_match.get('similarity') or 0.0):.4f}",
+            flush=True,
+        )
+    elif precedents:
+        print(
+            f"[RAG INTERCEPTOR] Sin bypass · flujo enriquecido con {len(precedents)} precedente(s).",
+            flush=True,
+        )
+    else:
+        print("[RAG INTERCEPTOR] Sin bypass ni precedentes por encima del suelo.", flush=True)
+
+    return {
+        "precedents": precedents,
+        "bypass_match": bypass_match,
+        "query_text": query_text,
+    }
+
+
 def run_rag_bypass(
     evidencia_texto: str,
     evidencia_imagen_url: str,
@@ -93,43 +247,15 @@ def run_rag_bypass(
     c) Si similitud > umbral, devuelve ForensicReport y dossier técnico del caso origen.
     d) Si no hay match, None.
     """
-    threshold = _resolve_similarity_threshold(similarity_threshold)
-    query_text = compose_intercept_query_text(
+    outcome = run_rag_intercept(
         evidencia_texto,
-        evidencia_imagen_url=evidencia_imagen_url,
+        evidencia_imagen_url,
         object_description=object_description,
+        exclude_case_id=exclude_case_id,
+        similarity_threshold=similarity_threshold,
         expedient_meta=expedient_meta,
     )
-    if len(query_text.strip()) < 10:
-        print(
-            f"[RAG] top_score=None candidate=None threshold={threshold:.4f} "
-            f"motivo=query_intake_demasiado_corta ({len(query_text.strip())} chars, min 10)",
-            flush=True,
-        )
-        return None
-    vector = generate_text_embedding(query_text)
-    if not vector:
-        print(
-            f"[RAG] top_score=None candidate=None threshold={threshold:.4f} motivo=embedding_no_generado",
-            flush=True,
-        )
-        return None
-    print(
-        f"[RAG INTERCEPTOR] Consulta vectorizada ({len(query_text)} chars) · umbral={threshold:.4f}",
-        flush=True,
-    )
-    match = search_similar_historical_case(
-        vector,
-        threshold=threshold,
-        exclude_case_id=exclude_case_id,
-    )
-    if match:
-        print(
-            f"[RAG INTERCEPTOR] Match confirmado case_id={match.get('case_id')} "
-            f"top_score={float(match.get('similarity') or 0.0):.4f} threshold={threshold:.4f}",
-            flush=True,
-        )
-    return match
+    return outcome.get("bypass_match")
 
 
 def build_investigation_payload_from_rag_match(

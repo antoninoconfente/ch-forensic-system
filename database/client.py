@@ -814,6 +814,7 @@ def generate_text_embedding(text: str) -> list[float]:
 _RAG_BRAND_ATTR_KEYS = ("marca", "brand", "maker", "casa", "autor", "taller")
 _RAG_MODEL_ATTR_KEYS = ("modelo", "model", "referencia", "reference", "serie", "ref")
 _RAG_NOTAS_MAX = 520
+_RAG_APORTES_MAX = 960
 _RAG_INSC_MAX = 420
 
 
@@ -832,6 +833,110 @@ def _compact_rag_notes(*chunks: str, max_len: int = _RAG_NOTAS_MAX) -> str:
     if not parts:
         return ""
     return " | ".join(parts)[:max_len]
+
+
+def _normalize_rag_identity_token(value: str) -> str:
+    """Token comparable para marca/modelo/referencia (conserva dígitos tipo 925/127)."""
+    import re
+
+    raw = str(value or "").strip().casefold()
+    if not raw:
+        return ""
+    raw = re.sub(r"[^\w\s./\-]", " ", raw, flags=re.UNICODE)
+    raw = re.sub(r"\s+", " ", raw).strip()
+    return raw
+
+
+def _rag_tokens_match(left: str, right: str) -> bool:
+    a = _normalize_rag_identity_token(left)
+    b = _normalize_rag_identity_token(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 4 and len(b) >= 4 and (a in b or b in a):
+        return True
+    return False
+
+
+def _collect_manual_intake_chunks(
+    meta: dict,
+    *,
+    object_description: str = "",
+    intake_notes: str = "",
+    context_notes: str = "",
+    custom_title: str = "",
+) -> list[str]:
+    """Aportes manuales del perito sin recortes que borren nombres propios o referencias."""
+    m = dict(meta or {})
+    chunks: list[str] = []
+    for val in (
+        custom_title or m.get("custom_title"),
+        m.get("custom_brand"),
+        object_description or m.get("object_description"),
+        intake_notes or m.get("intake_notes"),
+        context_notes or m.get("context_notes"),
+    ):
+        text = str(val or "").strip()
+        if text:
+            chunks.append(text)
+    qa = m.get("question_answers")
+    if isinstance(qa, dict):
+        for question, answer in qa.items():
+            q = str(question or "").strip()
+            a = str(answer or "").strip()
+            if q and a and a not in ("—", "-"):
+                chunks.append(f"{q}: {a}")
+    for row in m.get("resolved_questions") or []:
+        if not isinstance(row, dict):
+            continue
+        q = str(row.get("pregunta_original") or row.get("question") or "").strip()
+        a = str(row.get("respuesta_usuario") or row.get("answer") or "").strip()
+        if q and a:
+            chunks.append(f"{q}: {a}")
+        elif a:
+            chunks.append(a)
+    forensic = m.get("forensic_report")
+    if isinstance(forensic, dict):
+        for row in forensic.get("preguntas_resueltas") or []:
+            if not isinstance(row, dict):
+                continue
+            q = str(row.get("pregunta_original") or "").strip()
+            a = str(row.get("respuesta_usuario") or "").strip()
+            if a and a not in ("—", "-"):
+                chunks.append(f"{q}: {a}" if q else a)
+    try:
+        from utils.expert_evidence import expert_evidence_synthesis
+
+        synth = expert_evidence_synthesis(m.get("expert_evidence"))
+        if synth.strip():
+            chunks.append(synth)
+    except Exception:
+        pass
+    return chunks
+
+
+def _inscripciones_from_intake_notes(*note_chunks: str) -> str:
+    import re
+
+    joined = " ".join(str(c or "").strip() for c in note_chunks if str(c or "").strip())
+    if not joined:
+        return ""
+    hits: list[str] = []
+    for pattern in (
+        r"\b9\d{2}\b",
+        r"\b1[0-9]{2}\b",
+        r"(?i)(punzon|poinçon|cuño|cuo|sello|inscrip\w*)\s*[:=]?\s*[^|;\n]{2,80}",
+    ):
+        for match in re.finditer(pattern, joined):
+            snippet = match.group(0).strip()
+            if snippet and snippet not in hits:
+                hits.append(snippet)
+            if len(hits) >= 6:
+                break
+        if len(hits) >= 6:
+            break
+    return "; ".join(hits)[:_RAG_INSC_MAX]
 
 
 def _inscripciones_from_forensic(forensic: dict) -> str:
@@ -894,6 +999,10 @@ def build_rag_fingerprint_from_forensic(metadata: dict, forensic: dict) -> dict[
             meta.get("intake_notes"),
             *(str(a).strip() for a in (fore.get("anomalies_detected") or [])[:2]),
         ),
+        "aportes_manuales": _compact_rag_notes(
+            *_collect_manual_intake_chunks(meta),
+            max_len=_RAG_APORTES_MAX,
+        ),
     }
 
 
@@ -908,7 +1017,25 @@ def build_rag_fingerprint_from_intake(
     meta = dict(metadata or {})
     forensic = meta.get("forensic_report")
     if isinstance(forensic, dict) and forensic:
-        return build_rag_fingerprint_from_forensic(meta, forensic)
+        fp = build_rag_fingerprint_from_forensic(meta, forensic)
+        manual = _collect_manual_intake_chunks(
+            meta,
+            object_description=object_description,
+            intake_notes=intake_notes,
+            context_notes=context_notes,
+            custom_title=custom_title,
+        )
+        if manual:
+            fp["aportes_manuales"] = _compact_rag_notes(*manual, max_len=_RAG_APORTES_MAX)
+        return fp
+    manual = _collect_manual_intake_chunks(
+        meta,
+        object_description=object_description,
+        intake_notes=intake_notes,
+        context_notes=context_notes,
+        custom_title=custom_title,
+    )
+    inscripciones = _inscripciones_from_intake_notes(intake_notes, context_notes, *manual)
     return {
         "tipo": (
             custom_title or meta.get("custom_title") or object_description or meta.get("object_description") or ""
@@ -919,8 +1046,14 @@ def build_rag_fingerprint_from_intake(
         "materiales": "",
         "pureza": "",
         "peso_volumen": "",
-        "inscripciones": "",
-        "notas_clave": _compact_rag_notes(intake_notes, context_notes, object_description),
+        "inscripciones": inscripciones,
+        "notas_clave": _compact_rag_notes(
+            intake_notes,
+            context_notes,
+            object_description,
+            max_len=_RAG_NOTAS_MAX,
+        ),
+        "aportes_manuales": _compact_rag_notes(*manual, max_len=_RAG_APORTES_MAX) if manual else "",
     }
 
 
@@ -937,6 +1070,7 @@ def compose_rag_semantic_document(fingerprint: dict[str, str]) -> str:
         ("Peso/volumen", "peso_volumen"),
         ("Punzones/inscripciones", "inscripciones"),
         ("Notas clave", "notas_clave"),
+        ("Aportes manuales", "aportes_manuales"),
     )
     lines: list[str] = []
     for label, key in rows:
@@ -1104,11 +1238,121 @@ def upsert_case_embedding(case_id: str, taxonomy_key: str, summary_text: str) ->
     return True
 
 
-def _fetch_top_case_embedding_match(
+def _normalize_evidence_path(path: str) -> str:
+    import os
+
+    return os.path.normpath(str(path or "").strip())
+
+
+def evidence_digest_for_path(path: str) -> str:
+    """SHA-256 del fichero local de evidencia (vacío si no legible)."""
+    import hashlib
+    from pathlib import Path
+
+    p = Path(str(path or "").strip())
+    if not p.is_file():
+        return ""
+    try:
+        digest = hashlib.sha256()
+        with p.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return ""
+
+
+def collect_expedient_evidence_paths(metadata: dict | None) -> list[str]:
+    meta = dict(metadata or {})
+    paths: list[str] = []
+    for raw in (meta.get("image_path"), *(meta.get("evidence_urls") or [])):
+        text = str(raw or "").strip()
+        if text and text not in paths:
+            paths.append(text)
+    try:
+        from utils.expert_evidence import expert_evidence_image_paths
+
+        for p in expert_evidence_image_paths(meta.get("expert_evidence")):
+            if p and p not in paths:
+                paths.append(p)
+    except Exception:
+        pass
+    return paths
+
+
+def rag_evidence_identity_matches(
+    query_paths: list[str] | None,
+    candidate_metadata: dict | None,
+) -> tuple[bool, str]:
+    """Coincidencia determinista por misma ruta normalizada o mismo hash de fichero."""
+    candidate_paths = collect_expedient_evidence_paths(candidate_metadata)
+    if not query_paths or not candidate_paths:
+        return False, "sin_rutas_comparables"
+    norm_q = {_normalize_evidence_path(p) for p in query_paths if str(p or "").strip()}
+    norm_c = {_normalize_evidence_path(p) for p in candidate_paths if str(p or "").strip()}
+    if norm_q & norm_c:
+        return True, "misma_ruta_evidencia"
+    dig_q = {evidence_digest_for_path(p) for p in query_paths}
+    dig_q.discard("")
+    dig_c = {evidence_digest_for_path(p) for p in candidate_paths}
+    dig_c.discard("")
+    if dig_q & dig_c:
+        return True, "mismo_hash_evidencia"
+    return False, "evidencia_distinta"
+
+
+def rag_identity_bypass_eligible(
+    query_fingerprint: dict[str, str] | None,
+    candidate_metadata: dict | None,
+    similarity: float,
+    similarity_threshold: float,
+    *,
+    query_evidence_paths: list[str] | None = None,
+) -> tuple[bool, str]:
+    """Bypass estricto: evidencia determinista o alta similitud + marca/modelo alineados."""
+    sim = float(similarity)
+    thr = float(similarity_threshold)
+    meta = dict(candidate_metadata or {})
+    qfp = dict(query_fingerprint or {})
+    forensic = meta.get("forensic_report") if isinstance(meta.get("forensic_report"), dict) else {}
+    cfp = build_rag_fingerprint_from_forensic(meta, forensic)
+
+    ev_ok, ev_reason = rag_evidence_identity_matches(query_evidence_paths, meta)
+    if ev_ok:
+        usable, u_reason = historical_match_is_usable(meta, forensic)
+        if usable:
+            return True, ev_reason
+        return False, f"evidencia_ok_pero_{u_reason}"
+
+    if sim < thr:
+        return False, "bajo_umbral_bypass"
+
+    marca_q = str(qfp.get("marca") or "").strip()
+    modelo_q = str(qfp.get("modelo") or "").strip()
+    marca_c = str(cfp.get("marca") or meta.get("custom_brand") or "").strip()
+    modelo_c = str(cfp.get("modelo") or "").strip()
+
+    marca_ok = _rag_tokens_match(marca_q, marca_c) if marca_q and marca_c else False
+    modelo_ok = _rag_tokens_match(modelo_q, modelo_c) if modelo_q and modelo_c else False
+    if marca_ok and (modelo_ok or len(_normalize_rag_identity_token(modelo_q)) < 2):
+        usable, reason = historical_match_is_usable(meta, forensic)
+        if usable:
+            return True, "marca_alineada_alta_similitud"
+        return False, reason
+    if modelo_ok and len(_normalize_rag_identity_token(modelo_q)) >= 3:
+        usable, reason = historical_match_is_usable(meta, forensic)
+        if usable:
+            return True, "modelo_referencia_alineados"
+        return False, reason
+    return False, "identidad_insuficiente_para_bypass"
+
+
+def _fetch_top_case_embedding_matches(
     query_embedding: list[float],
     *,
+    limit: int = 3,
     exclude_case_id: str | None = None,
-) -> dict | None:
+) -> list[dict]:
     q_literal = _vector_literal(query_embedding)
     exclude = (exclude_case_id or "").strip() or None
     sql = text(
@@ -1117,26 +1361,115 @@ def _fetch_top_case_embedding_match(
             ce.case_id,
             ce.taxonomy_key,
             ce.summary_text,
+            c.custom_brand,
+            c.custom_title,
+            c.object_description,
             1 - (ce.embedding <=> CAST(:query_vec AS vector)) AS similarity
         FROM case_embeddings ce
+        JOIN cases c ON c.id = ce.case_id
         WHERE (:exclude_id IS NULL OR ce.case_id <> :exclude_id)
         ORDER BY ce.embedding <=> CAST(:query_vec AS vector)
-        LIMIT 1
+        LIMIT :result_limit
         """
     )
     with SessionLocal() as session:
-        row = session.execute(
+        rows = session.execute(
             sql,
-            {"query_vec": q_literal, "exclude_id": exclude},
-        ).mappings().first()
-    if not row:
-        return None
-    return {
-        "case_id": str(row.get("case_id") or "").strip(),
-        "taxonomy_key": row.get("taxonomy_key"),
-        "summary_text": row.get("summary_text") or "",
-        "similarity": float(row.get("similarity") or 0.0),
-    }
+            {
+                "query_vec": q_literal,
+                "exclude_id": exclude,
+                "result_limit": max(1, int(limit)),
+            },
+        ).mappings()
+        out: list[dict] = []
+        for row in rows:
+            cid = str(row.get("case_id") or "").strip()
+            if not cid:
+                continue
+            title = row.get("custom_title") or row.get("object_description") or cid
+            out.append(
+                {
+                    "case_id": cid,
+                    "taxonomy_key": row.get("taxonomy_key"),
+                    "summary_text": row.get("summary_text") or "",
+                    "similarity": float(row.get("similarity") or 0.0),
+                    "brand": row.get("custom_brand") or "",
+                    "title": title or "",
+                }
+            )
+        return out
+
+
+def _fetch_top_case_embedding_match(
+    query_embedding: list[float],
+    *,
+    exclude_case_id: str | None = None,
+) -> dict | None:
+    rows = _fetch_top_case_embedding_matches(
+        query_embedding,
+        limit=1,
+        exclude_case_id=exclude_case_id,
+    )
+    return rows[0] if rows else None
+
+
+def search_historical_precedents(
+    query_embedding: list[float],
+    *,
+    limit: int = 3,
+    min_score: float = 0.72,
+    exclude_case_id: str | None = None,
+) -> list[dict]:
+    """Memoria activa Top-K (similitud mínima configurable) para contexto de agentes."""
+    if len(query_embedding) != _EMBEDDING_DIM:
+        return []
+    floor = float(min_score)
+    top_k = max(1, int(limit))
+    try:
+        rows = _fetch_top_case_embedding_matches(
+            query_embedding,
+            limit=top_k + 5,
+            exclude_case_id=exclude_case_id,
+        )
+        precedents: list[dict] = []
+        for idx, row in enumerate(rows, start=1):
+            sim = float(row.get("similarity") or 0.0)
+            cid = str(row.get("case_id") or "")
+            print(
+                f"[RAG] precedente_rank={idx} case_id={cid} score={sim:.4f} min_score={floor:.4f}",
+                flush=True,
+            )
+            if sim < floor:
+                continue
+            meta = get_case_expedient_metadata(cid)
+            forensic = meta.get("forensic_report") if isinstance(meta.get("forensic_report"), dict) else {}
+            tech = str(forensic.get("technical_summary") or "").strip()[:600]
+            precedents.append(
+                {
+                    **row,
+                    "technical_summary": tech,
+                    "custom_brand": meta.get("custom_brand") or row.get("brand") or "",
+                    "custom_title": meta.get("custom_title") or row.get("title") or "",
+                }
+            )
+            if len(precedents) >= top_k:
+                break
+        if not precedents:
+            print(
+                f"[RAG] precedentes_activos=0 min_score={floor:.4f} top_k={top_k}",
+                flush=True,
+            )
+        else:
+            ids = ",".join(str(p.get("case_id") or "") for p in precedents)
+            scores = ",".join(f"{float(p.get('similarity') or 0.0):.4f}" for p in precedents)
+            print(
+                f"[RAG] precedentes_activos={len(precedents)} cases=[{ids}] scores=[{scores}]",
+                flush=True,
+            )
+        return precedents
+    except Exception as exc:
+        print(f"[RAG] precedentes_activos falló: {exc}", flush=True)
+        return []
 
 
 def search_similar_historical_case(
@@ -1144,8 +1477,10 @@ def search_similar_historical_case(
     threshold: float = 0.86,
     *,
     exclude_case_id: str | None = None,
+    query_fingerprint: dict[str, str] | None = None,
+    query_evidence_paths: list[str] | None = None,
 ) -> dict | None:
-    """Expediente histórico más cercano si la similitud coseno supera el umbral (768d)."""
+    """Bypass estricto: candidato #1 solo si identidad/evidencia o similitud+marca-modelo son seguros."""
     thr = float(threshold)
     if len(query_embedding) != _EMBEDDING_DIM:
         print(
@@ -1167,24 +1502,25 @@ def search_similar_historical_case(
             f"[RAG] top_score={similarity:.4f} candidate={candidate_id} threshold={thr:.4f}",
             flush=True,
         )
-        if similarity < thr:
-            print(
-                f"[RAG] sin_match motivo=bajo_umbral delta={thr - similarity:.4f}",
-                flush=True,
-            )
-            return None
         meta = get_case_expedient_metadata(candidate_id)
         forensic = meta.get("forensic_report") or {}
-        usable, reason = historical_match_is_usable(meta, forensic if isinstance(forensic, dict) else None)
-        if not usable:
+        bypass_ok, bypass_reason = rag_identity_bypass_eligible(
+            query_fingerprint,
+            meta,
+            similarity,
+            thr,
+            query_evidence_paths=query_evidence_paths,
+        )
+        if not bypass_ok:
             print(
-                f"[RAG] sin_match candidate={candidate_id} top_score={similarity:.4f} "
-                f"threshold={thr:.4f} motivo={reason}",
+                f"[RAG] sin_bypass candidate={candidate_id} top_score={similarity:.4f} "
+                f"threshold={thr:.4f} motivo={bypass_reason}",
                 flush=True,
             )
             return None
         print(
-            f"[RAG] match_ok candidate={candidate_id} top_score={similarity:.4f} threshold={thr:.4f}",
+            f"[RAG] bypass_ok candidate={candidate_id} top_score={similarity:.4f} "
+            f"threshold={thr:.4f} motivo={bypass_reason}",
             flush=True,
         )
         return {

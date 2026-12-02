@@ -24,7 +24,11 @@ from agents.schemas import (
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
 from utils.expedient_workflow import apply_expedient_state_transition
 from utils.parsers import pending_actionable_requests
-from agents.rag_interceptor import build_investigation_payload_from_rag_match, run_rag_bypass
+from agents.rag_interceptor import (
+    build_gallery_precedents_context_block,
+    build_investigation_payload_from_rag_match,
+    run_rag_intercept,
+)
 from utils.rfi_workflow import (
     WORKFLOW_AWAITING_EXPERT,
     WORKFLOW_COMPLETED,
@@ -656,10 +660,11 @@ class ExpertCouncilOrchestrator:
 
         prior_extras = _merge_expedient_metadata(case_id, prior_case_extras)
 
+        rag_gallery_precedents: list[dict] = []
         # RAG: antes de expert_requests, estados de workflow y llamadas a agentes.
         if not prior_forensic_report:
             try:
-                rag_match = run_rag_bypass(
+                rag_outcome = run_rag_intercept(
                     evidencia_texto=context_notes,
                     evidencia_imagen_url=_primary_evidence_path(image_paths),
                     object_description=(
@@ -669,11 +674,13 @@ class ExpertCouncilOrchestrator:
                     exclude_case_id=(case_id or "").strip() or None,
                     expedient_meta=prior_extras,
                 )
+                rag_gallery_precedents = list(rag_outcome.get("precedents") or [])
+                rag_match = rag_outcome.get("bypass_match")
                 if rag_match:
                     score = float(rag_match.get("similarity") or 0.0)
                     source = rag_match.get("case_id")
                     print(
-                        f"[RAG INTERCEPTOR] 🟢 MATCH ENCONTRADO. Bypass activado. "
+                        f"[RAG INTERCEPTOR] 🟢 BYPASS ESTRICTO activado. "
                         f"case_id={source} top_score={score:.4f}",
                         flush=True,
                     )
@@ -682,7 +689,16 @@ class ExpertCouncilOrchestrator:
                         target_case_id=case_id,
                         object_description=object_description,
                     )
-                print("[RAG INTERCEPTOR] 🟡 Objeto inédito. Despertando enjambre...", flush=True)
+                precedent_block = build_gallery_precedents_context_block(rag_gallery_precedents)
+                if precedent_block:
+                    context_notes = f"{precedent_block}\n\n{context_notes}"
+                    print(
+                        f"[RAG INTERCEPTOR] 🟡 Sin bypass · {len(rag_gallery_precedents)} "
+                        "precedente(s) inyectados al contexto de agentes.",
+                        flush=True,
+                    )
+                else:
+                    print("[RAG INTERCEPTOR] 🟡 Objeto inédito. Despertando enjambre...", flush=True)
             except Exception as e:
                 print(
                     f"[RAG INTERCEPTOR] 🔴 ERROR CRÍTICO: {e}. Fallback al enjambre.",
