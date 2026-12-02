@@ -632,6 +632,11 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
 
     from agents.schemas import forensic_expert_requests_from_dict
 
+    try:
+        from agents.schemas import expert_request_looks_like_reflection
+    except ImportError:
+        expert_request_looks_like_reflection = lambda _p: False  # noqa: E731
+
     for item in forensic_expert_requests_from_dict(forensic):
         if isinstance(item, dict) and item.get("is_resolved"):
             continue
@@ -642,6 +647,15 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
                 **item,
                 "internal_reasoning": "Dato físico requerido para cierre pericial.",
             }
+        probe_q = ""
+        try:
+            from agents.schemas import expert_request_direct_question
+
+            probe_q = expert_request_direct_question(item)
+        except ImportError:
+            probe_q = str(item.get("direct_question") or item.get("user_prompt") or "").strip()
+        if probe_q.casefold() in resolved_prompts or expert_request_looks_like_reflection(probe_q):
+            continue
         view = normalize_actionable_request(item)
         if not view:
             try:

@@ -21,6 +21,14 @@ FORENSIC_STRICT_QUESTIONS_USE_DIRECTIVE = """
 USO ESTRICTO DE expert_requests: El array expert_requests es EXCLUSIVAMENTE para datos físicos bloqueantes (pesar, medir en báscula/calibre, foto macro imprescindible, tipología si la anatomía es incomprensible). Tienes TERMINANTEMENTE PROHIBIDO usarlo para observaciones, hipótesis o tareas visuales al humano. Todo razonamiento va SOLO en global_audit_trail.
 """
 
+FORENSIC_EXPERT_REQUESTS_GOLDEN_RULE = """
+REGLA DE ORO — expert_requests (ESTRICTA):
+La lista expert_requests es ÚNICA Y EXCLUSIVAMENTE para solicitar datos físicos FALTANTES que te impidan cerrar el peritaje o tasación (peso en báscula, medida en mm, foto macro imprescindible, anatomía irreconocible).
+NUNCA incluyas conclusiones, confirmaciones, agradecimientos ni reflexiones sobre datos ya proporcionados.
+Si el usuario ya respondió en notas, expert_evidence o preguntas_resueltas, o si no necesitas más datos, DEBES devolver expert_requests: [] (lista vacía).
+Las confirmaciones del perito y el impacto en certeza/tasación van SOLO en global_audit_trail o technical_summary, NUNCA en expert_requests.
+"""
+
 FORENSIC_JSON_GEMSTONES_FIELDS = """
 detected_gemstones: lista obligatoria en el JSON. Si no hay gemas secundarias ni pavé contable, debes dejar la lista estrictamente VACÍA []. No inventes piedras por defecto ni rellenes con "micro pavé" genérico.
 Cada elemento solo cuando hay piedra identificable debe incluir:

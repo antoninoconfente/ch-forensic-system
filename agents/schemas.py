@@ -107,6 +107,34 @@ def infer_parent_domain(taxonomy_key: str) -> str:
     return parts[0] if parts else normalize_snake_key(taxonomy_key)
 
 
+def coerce_locale_decimal(value: object) -> float | None:
+    """Normaliza '31,63' → 31.63 antes de validación Pydantic."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text or text.casefold() in _VALUATION_NON_AMOUNT:
+        return None
+    text = text.replace(",", ".")
+    text = re.sub(r"[^\d.\-+]", "", text)
+    if not text or text in (".", "-", "+"):
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def coerce_locale_int(value: object) -> int | None:
+    parsed = coerce_locale_decimal(value)
+    if parsed is None:
+        return None
+    return int(round(parsed))
+
+
 class SerialDecoding(BaseModel):
     """Decodificación pericial obligatoria cuando la pieza tiene número de serie o referencia de fábrica."""
 
@@ -152,6 +180,11 @@ class DimensionsMm(BaseModel):
     width: float | None = Field(default=None, description="Ancho en mm")
     height: float | None = Field(default=None, description="Alto o espesor en mm")
     diameter: float | None = Field(default=None, description="Diámetro en mm")
+
+    @field_validator("length", "width", "height", "diameter", mode="before")
+    @classmethod
+    def normalize_mm_numbers(cls, value: object) -> float | None:
+        return coerce_locale_decimal(value)
 
 
 class ResolvedRequest(BaseModel):
@@ -592,6 +625,20 @@ class ForensicReport(BaseModel):
             data["expert_requests"] = cleaned_reqs
         else:
             data["expert_requests"] = []
+        resolved_keys = {
+            str(r.get("pregunta_original") or "").strip().casefold()
+            for r in (data.get("preguntas_resueltas") or [])
+            if isinstance(r, dict) and str(r.get("pregunta_original") or "").strip()
+        }
+        filtered_reqs: list[dict] = []
+        for row in data.get("expert_requests") or []:
+            if not isinstance(row, dict):
+                continue
+            dq = str(row.get("direct_question") or row.get("user_prompt") or "").strip()
+            if dq.casefold() in resolved_keys or expert_request_looks_like_reflection(dq):
+                continue
+            filtered_reqs.append(row)
+        data["expert_requests"] = filtered_reqs
         data.pop("recomendaciones", None)
         data.pop("active_questions", None)
         data.pop("expert_question", None)
@@ -604,6 +651,17 @@ class ForensicReport(BaseModel):
             item_type = str(jd.get("jewelry_typology") or "").strip()
         if item_type:
             data["item_type"] = item_type
+
+        if "confidence_score" in data:
+            coerced_score = coerce_locale_int(data.get("confidence_score"))
+            if coerced_score is not None:
+                data["confidence_score"] = max(0, min(100, coerced_score))
+
+        dm = data.get("dimensions_mm")
+        if isinstance(dm, dict):
+            for key in ("length", "width", "height", "diameter"):
+                if key in dm:
+                    dm[key] = coerce_locale_decimal(dm.get(key))
 
         if data.get("global_audit_trail") is None:
             data["global_audit_trail"] = []
@@ -659,6 +717,54 @@ def serial_decoding_dict(report: ForensicReport | dict) -> dict[str, str]:
             return {k: str(sd.get(k) or "").strip() for k in SERIAL_DECODING_FIELD_KEYS}
         data = forensic.get("key_attributes") or {}
     return {k: str(data.get(k) or "").strip() for k in SERIAL_DECODING_FIELD_KEYS}
+
+
+_REFLECTION_NOT_RFI_MARKERS = (
+    "confirmamos",
+    "según lo",
+    "según la",
+    "queda claro",
+    "ya indicó",
+    "ya indicaste",
+    "gracias",
+    "conclusión",
+    "reflexión",
+    "de acuerdo con",
+    "como ya",
+    "dato confirmado",
+)
+
+
+def expert_request_looks_like_reflection(prompt: str) -> bool:
+    """Filtra pseudo-preguntas que son conclusiones (Etapa 2.2)."""
+    text = str(prompt or "").strip()
+    if not text:
+        return True
+    low = text.casefold()
+    if any(marker in low for marker in _REFLECTION_NOT_RFI_MARKERS):
+        return True
+    if "?" not in text and len(text) > 160:
+        return True
+    return False
+
+
+def prune_expert_requests_against_resolved(report: ForensicReport) -> ForensicReport:
+    """Retira expert_requests ya cubiertas en preguntas_resueltas o que son reflexiones."""
+    resolved = {
+        str(r.pregunta_original or "").strip().casefold()
+        for r in (report.preguntas_resueltas or [])
+        if str(r.pregunta_original or "").strip()
+    }
+    kept: list[ExpertRequest] = []
+    for req in report.expert_requests or []:
+        prompt = expert_request_direct_question(req)
+        key = prompt.casefold()
+        if not prompt or key in resolved or expert_request_looks_like_reflection(prompt):
+            continue
+        kept.append(req)
+    if len(kept) == len(report.expert_requests or []):
+        return report
+    return report.model_copy(update={"expert_requests": kept})
 
 
 def deduplicate_forensic_expert_requests(report: ForensicReport) -> ForensicReport:

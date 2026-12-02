@@ -2070,6 +2070,17 @@ def index_page():
 
         det_alerts, _ = parse_dictamen_sections(dictamen_text)
         pending_actionable = pending_actionable_requests(case_metadata, det_alerts)
+        forensic_meta = case_metadata.get("forensic_report") if isinstance(case_metadata.get("forensic_report"), dict) else {}
+        resolved_prompt_keys = {
+            str(r.get("pregunta_original") or "").strip().casefold()
+            for r in (forensic_meta.get("preguntas_resueltas") or [])
+            if isinstance(r, dict) and str(r.get("pregunta_original") or "").strip()
+        }
+        pending_actionable = [
+            rec
+            for rec in pending_actionable
+            if expert_request_direct_question(rec).casefold() not in resolved_prompt_keys
+        ]
         pending_q = [expert_request_direct_question(rec) for rec in pending_actionable if expert_request_direct_question(rec)]
         rfi_channel_visible = expert_rfi_channel_visible(case_metadata)
         categorized = _deduplicate_and_Categorize_dictamen(dictamen_text)
@@ -2182,12 +2193,22 @@ def index_page():
                     if rfi_channel_visible:
                         historia_widgets: dict[str, object] = {}
                         historia_files: dict[str, tuple[str, bytes]] = {}
+                        edit_hist = ui.checkbox(
+                            "Editar historial archivado (avanzado)",
+                            value=bool(state.get("rfi_edit_historial")),
+                        ).classes("mb-2")
+                        edit_hist.bind_value(state, "rfi_edit_historial")
                         has_historial = render_resolved_requests_history(
                             discipline_ctx,
                             question_answers=ficha.get("question_answers") or {},
                             widgets_out=historia_widgets,
                             files_out=historia_files,
+                            allow_edit=bool(state.get("rfi_edit_historial")),
                         )
+                        if pending_actionable:
+                            ui.html(
+                                "<span class='micro-coord mt-4'>/// PETICIONES PENDIENTES (expert_requests)</span>"
+                            )
 
                         async def _on_rfi_evidence_upload(user_prompt: str, fname: str, fbytes: bytes):
                             return await run.io_bound(
@@ -2214,9 +2235,14 @@ def index_page():
                                     for i, q in enumerate(pending_q)
                                     if mesa_files_by_prompt.get(q)
                                 }
-                                historia_answers = {
-                                    q: (w.value or "") for q, w in historia_widgets.items()
-                                }
+                                historia_answers = (
+                                    {
+                                        q: (w.value or "")
+                                        for q, w in historia_widgets.items()
+                                    }
+                                    if state.get("rfi_edit_historial")
+                                    else {}
+                                )
                                 updated = await run.io_bound(
                                     commit_ficha_answers,
                                     case_id,
@@ -2267,6 +2293,7 @@ def index_page():
                             and has_historial
                             and not pending_actionable
                             and historia_widgets
+                            and state.get("rfi_edit_historial")
                         ):
                             hist_recalc_btn = ui.button(
                                 "Actualizar historial y Recalcular",

@@ -582,8 +582,9 @@ def render_resolved_requests_history(
     question_answers: dict | None = None,
     widgets_out: dict[str, object] | None = None,
     files_out: dict[str, tuple[str, bytes]] | None = None,
+    allow_edit: bool = False,
 ) -> bool:
-    """Historial editable de preguntas ya respondidas. Devuelve True si hay entradas."""
+    """Historial de preguntas resueltas (solo lectura salvo allow_edit explícito)."""
     forensic = case_data.get("forensic_report") if isinstance(case_data.get("forensic_report"), dict) else {}
     raw = forensic.get("preguntas_resueltas") or []
     items = [r for r in raw if isinstance(r, dict) and str(r.get("pregunta_original") or "").strip()]
@@ -596,7 +597,10 @@ def render_resolved_requests_history(
     widgets_out.clear()
     files_out.clear()
 
-    ui.html("<span class='micro-coord mt-2'>/// HISTORIAL DE RESOLUCIÓN</span>")
+    ui.html(
+        "<span class='micro-coord mt-2'>/// HISTORIAL DE RESOLUCIÓN "
+        "(solo lectura — no confundir con peticiones pendientes)</span>"
+    )
     with ui.column().classes("w-full gap-3 mt-2"):
         for entry in items:
             pregunta = str(entry.get("pregunta_original") or "").strip()
@@ -608,29 +612,43 @@ def render_resolved_requests_history(
                 "w-full gap-2 p-3 border border-[#E5E0D6] bg-[#F8F6F2] opacity-90"
             ):
                 ui.html(
-                    f"<p class='m-0 text-[11px] text-[#625E57] leading-relaxed'>{html.escape(pregunta)}</p>"
+                    f"<p class='m-0 text-[11px] text-[#625E57] leading-relaxed'>"
+                    f"<strong>Pregunta archivada:</strong> {html.escape(pregunta)}</p>"
                 )
-                widgets_out[pregunta] = ui.input(
-                    label="Respuesta (Editable)",
-                    value=prior,
-                    placeholder="Corrija o complete la respuesta registrada…",
-                ).classes("w-full")
+                if allow_edit:
+                    widgets_out[pregunta] = ui.input(
+                        label="Respuesta (modo edición)",
+                        value=prior,
+                        placeholder="Corrija o complete la respuesta registrada…",
+                    ).classes("w-full")
 
-                def make_hist_up(q_key: str):
-                    async def _up(e):
-                        fname, fbytes = await _extract_upload_bytes(e)
-                        if fbytes:
-                            files_out[q_key] = (fname, fbytes)
-                            ui.notify("Evidencia actualizada en el historial", type="positive")
+                    def make_hist_up(q_key: str):
+                        async def _up(e):
+                            fname, fbytes = await _extract_upload_bytes(e)
+                            if fbytes:
+                                files_out[q_key] = (fname, fbytes)
+                                ui.notify("Evidencia actualizada en el historial", type="positive")
 
-                    return _up
+                        return _up
 
-                hist_upload = ui.upload(
-                    label="Cambiar / adjuntar foto de evidencia",
-                    auto_upload=True,
-                    multiple=False,
-                ).props("accept=.jpg,.jpeg,.png,.webp flat").classes("w-full editorial-uploader")
-                hist_upload.on_upload(make_hist_up(pregunta))
+                    hist_upload = ui.upload(
+                        label="Cambiar / adjuntar foto de evidencia",
+                        auto_upload=True,
+                        multiple=False,
+                    ).props("accept=.jpg,.jpeg,.png,.webp flat").classes("w-full editorial-uploader")
+                    hist_upload.on_upload(make_hist_up(pregunta))
+                else:
+                    resp_html = html.escape(prior or "—")
+                    ui.html(
+                        f"<p class='m-0 text-[13px] text-[#141413] leading-relaxed'>"
+                        f"<strong>Respuesta registrada:</strong> {resp_html}</p>"
+                    )
+                    ev_urls = entry.get("evidence_urls") or []
+                    if ev_urls:
+                        ui.html(
+                            f"<p class='m-0 text-[11px] text-[#625E57]'>"
+                            f"Evidencias: {len(ev_urls)} archivo(s) en expediente</p>"
+                        )
 
     return True
 

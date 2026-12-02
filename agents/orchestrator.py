@@ -18,6 +18,7 @@ from agents.schemas import (
     coerce_llm_valuation_amount,
     deduplicate_forensic_expert_requests,
     expert_request_direct_question,
+    prune_expert_requests_against_resolved,
     format_valuation_amount,
     format_valuation_band,
     infer_parent_domain,
@@ -38,6 +39,7 @@ from utils.rfi_workflow import (
     apply_pipeline_error_to_metadata,
     apply_rfi_pause_to_metadata,
     build_rfi_pause_dictamen,
+    build_resolved_requests_context_block,
 )
 from utils.expert_evidence import (
     build_expert_resolution_prompt_block,
@@ -207,6 +209,23 @@ def _resolve_expedient_title(report: ForensicReport, *, fallback: str = "") -> s
     return " ".join(title.split()[:6])
 
 
+def _materialize_forensic_for_storage(
+    report: ForensicReport,
+    *,
+    prior_forensic: dict | ForensicReport | None = None,
+) -> dict:
+    """Serializa forense sobrescribiendo expert_requests (sin fantasmas)."""
+    merged = report
+    if prior_forensic is not None:
+        merged = merge_preguntas_resueltas(prior_forensic, merged)
+    merged = deduplicate_forensic_expert_requests(merged)
+    merged = prune_expert_requests_against_resolved(merged)
+    data = _forensic_report_dict(merged)
+    data["expert_requests"] = list(data.get("expert_requests") or [])
+    data["preguntas_resueltas"] = list(data.get("preguntas_resueltas") or [])
+    return data
+
+
 def _forensic_report_dict(report: ForensicReport) -> dict:
     data = report.model_dump(mode="json")
     if not data.get("parent_domain"):
@@ -320,7 +339,7 @@ def _orchestrator_halt_for_rfi(
     ai_connection_errors: list[str],
 ) -> dict:
     """Único HALT RFI: sin tasador ni logística; persistencia y AWAITING_EXPERT."""
-    forensic_dump = _forensic_report_dict(parsed_forensic)
+    forensic_dump = _materialize_forensic_for_storage(parsed_forensic)
     forensic_dump = _sync_forensic_expert_requests_for_storage(
         forensic_dump,
         parsed_forensic,
@@ -911,6 +930,13 @@ class ExpertCouncilOrchestrator:
 
         expert_entries = normalize_expert_evidence(prior_extras.get("expert_evidence"))
         expert_directive = build_expert_resolution_prompt_block(expert_entries)
+        if prior_forensic_report:
+            resolved_block = build_resolved_requests_context_block(
+                prior_forensic_report if isinstance(prior_forensic_report, dict) else None,
+                prior_extras.get("question_answers"),
+            )
+            if resolved_block:
+                context_notes = f"{resolved_block}\n\n{context_notes}"
         if expert_directive:
             context_notes = f"{expert_directive}\n\n{context_notes}"
             if supplemental_instructions:
@@ -972,14 +998,17 @@ class ExpertCouncilOrchestrator:
 
         expedient_custom_title = ""
         if parsed_forensic is not None:
+            if prior_forensic_report is not None:
+                parsed_forensic = merge_preguntas_resueltas(prior_forensic_report, parsed_forensic)
             parsed_forensic = deduplicate_forensic_expert_requests(parsed_forensic)
+            parsed_forensic = prune_expert_requests_against_resolved(parsed_forensic)
             expedient_custom_title = _resolve_expedient_title(parsed_forensic, fallback=object_description)
             _council_log(f"[FORENSE] Título de expediente — {expedient_custom_title}")
 
         pending_rfi_requests: list[dict] = []
         if parsed_forensic is not None:
             probe_meta = {
-                "forensic_report": _forensic_report_dict(parsed_forensic),
+                "forensic_report": _materialize_forensic_for_storage(parsed_forensic),
                 "question_answers": prior_extras.get("question_answers") or {},
             }
             pending_rfi_requests = pending_actionable_requests(probe_meta, "")
@@ -1080,7 +1109,7 @@ class ExpertCouncilOrchestrator:
             parsed_forensic = merge_forensic_historical_fields(prior_forensic_report, parsed_forensic)
 
         if parsed_forensic is not None:
-            forensic_dump = _forensic_report_dict(parsed_forensic)
+            forensic_dump = _materialize_forensic_for_storage(parsed_forensic)
         elif forensic_report is not None:
             try:
                 if hasattr(forensic_report, "model_dump"):
@@ -1107,7 +1136,7 @@ class ExpertCouncilOrchestrator:
         if parsed_forensic is not None:
             draft_extras = {
                 "domain_taxonomy": parsed_forensic.taxonomy_key,
-                "forensic_report": _forensic_report_dict(parsed_forensic),
+                "forensic_report": _materialize_forensic_for_storage(parsed_forensic),
                 "cad_blueprint": _merge_cad_seed(parsed_forensic),
                 "object_description_hint": parsed_forensic.category_name,
                 "custom_title": expedient_custom_title,

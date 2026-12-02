@@ -103,6 +103,43 @@ def resolve_rfi_workflow_state(
     return clear_rfi_pause_from_metadata(meta)
 
 
+def build_resolved_requests_context_block(
+    prior_forensic: dict | None,
+    question_answers: dict | None = None,
+) -> str:
+    """Contexto para re-peritaje: datos ya resueltos en Mesa (no re-preguntar)."""
+    from utils.parsers import _answer_text_present, _is_substantive_answer
+
+    prior = dict(prior_forensic or {})
+    qa = dict(question_answers or {})
+    lines = [
+        "=== CONTEXTO ADICIONAL — DATOS YA RESUELTOS (resolved_requests) ===",
+        "El orquestador ya registró estas respuestas. NO las repitas en expert_requests.",
+        "Si con esto puedes cerrar el peritaje físico, devuelve expert_requests: [].",
+    ]
+    seen: set[str] = set()
+    for row in prior.get("preguntas_resueltas") or []:
+        if not isinstance(row, dict):
+            continue
+        q = str(row.get("pregunta_original") or "").strip()
+        a = str(row.get("respuesta_usuario") or "").strip()
+        if not q or q.casefold() in seen:
+            continue
+        seen.add(q.casefold())
+        if a:
+            lines.append(f"- {q} → {a}")
+    for question, answer in qa.items():
+        q = str(question or "").strip()
+        a = str(answer or "").strip()
+        if not q or q.casefold() in seen:
+            continue
+        if not _is_substantive_answer(a) and not _answer_text_present(a):
+            continue
+        seen.add(q.casefold())
+        lines.append(f"- {q} → {a}")
+    return "" if len(lines) <= 3 else "\n".join(lines)
+
+
 def build_rfi_pause_dictamen(
     pending_requests: list[dict],
     *,
