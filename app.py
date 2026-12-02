@@ -548,7 +548,12 @@ def _build_autosave_payload(
     suggested = (investigation.get("draft_extras") or {}).get("suggested_status") or investigation.get(
         "suggested_status"
     )
-    if investigation.get("rfi_paused"):
+    if investigation.get("pipeline_error") or str(
+        investigation.get("workflow_state") or ""
+    ).upper() == "ERROR":
+        payload["status"] = "error"
+        payload["workflow_state"] = "ERROR"
+    elif investigation.get("rfi_paused"):
         payload["status"] = "awaiting_expert"
         payload["workflow_state"] = draft_extras.get("workflow_state") or "AWAITING_EXPERT"
     elif str(suggested or "").lower() == "dictaminado" or str(payload.get("status") or "").lower() == "dictaminado":

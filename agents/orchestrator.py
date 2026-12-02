@@ -16,6 +16,7 @@ from agents.schemas import (
     MarketValuationReport,
     ResolvedRequest,
     coerce_llm_valuation_amount,
+    deduplicate_forensic_expert_requests,
     format_valuation_amount,
     format_valuation_band,
     infer_parent_domain,
@@ -32,6 +33,8 @@ from agents.rag_interceptor import (
 from utils.rfi_workflow import (
     WORKFLOW_AWAITING_EXPERT,
     WORKFLOW_COMPLETED,
+    WORKFLOW_ERROR,
+    apply_pipeline_error_to_metadata,
     apply_rfi_pause_to_metadata,
     build_rfi_pause_dictamen,
 )
@@ -222,6 +225,135 @@ def _forensic_report_dict(report: ForensicReport) -> dict:
 def _council_log(step: str) -> None:
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{stamp}] {step}", flush=True)
+
+
+def _build_fatal_pipeline_response(
+    case_id: str,
+    exc: Exception,
+    *,
+    prior_extras: dict | None = None,
+    partial: dict | None = None,
+) -> dict:
+    """Único cierre en ERROR: evita PROCESSING infinito en UI."""
+    message = str(exc).strip() or exc.__class__.__name__
+    _council_log(f"[ORQUESTADOR] Error fatal — {message}")
+    meta = apply_pipeline_error_to_metadata(dict(prior_extras or {}), message)
+    dictamen = f"[ERR_ORCHESTRATOR_FATAL]: {message}"
+    cid = (case_id or "").strip()
+    if cid:
+        try:
+            from database.client import persist_orchestration_checkpoint
+
+            persist_orchestration_checkpoint(
+                cid,
+                meta,
+                dictamen_text=dictamen,
+                status="error",
+            )
+        except Exception as persist_exc:
+            _council_log(f"[ORQUESTADOR] Persistencia ERROR fallida: {persist_exc}")
+    out = {
+        "dictamen_text": dictamen,
+        "forensic_report": meta.get("forensic_report"),
+        "market_valuation_report": None,
+        "logistics_arbitrage_report": None,
+        "draft_extras": {
+            "workflow_state": WORKFLOW_ERROR,
+            "suggested_status": "error",
+            "global_audit_trail": meta.get("global_audit_trail") or [],
+        },
+        "workflow_state": WORKFLOW_ERROR,
+        "suggested_status": "error",
+        "status": "error",
+        "ai_connection_errors": [message],
+        "pipeline_error": True,
+    }
+    if partial:
+        out.update({k: v for k, v in partial.items() if k not in out})
+    return out
+
+
+def _orchestrator_halt_for_rfi(
+    *,
+    parsed_forensic: ForensicReport,
+    prior_extras: dict,
+    expert_entries: list,
+    pending_rfi_requests: list[dict],
+    expedient_custom_title: str,
+    case_id: str,
+    object_description: str,
+    ai_connection_errors: list[str],
+) -> dict:
+    """Único HALT RFI: sin tasador ni logística; persistencia y AWAITING_EXPERT."""
+    forensic_dump = _forensic_report_dict(parsed_forensic)
+    dictamen_text = build_rfi_pause_dictamen(
+        pending_rfi_requests,
+        technical_summary=parsed_forensic.technical_summary or "",
+    )
+    dictamen_text = _append_forensic_dictamen(dictamen_text, parsed_forensic)
+    dictamen_text = renumber_markdown_headers(dictamen_text)
+    draft_extras: dict = {
+        "domain_taxonomy": parsed_forensic.taxonomy_key,
+        "forensic_report": forensic_dump,
+        "cad_blueprint": _merge_cad_seed(parsed_forensic),
+        "object_description_hint": parsed_forensic.category_name,
+        "custom_title": expedient_custom_title,
+        "successful_queries": [],
+        "expert_evidence": expert_entries,
+        "workflow_state": WORKFLOW_AWAITING_EXPERT,
+        "suggested_status": "awaiting_expert",
+    }
+    pipeline_meta = apply_rfi_pause_to_metadata(
+        {
+            **prior_extras,
+            "forensic_report": forensic_dump,
+            "expert_evidence": expert_entries,
+            "question_answers": prior_extras.get("question_answers") or {},
+            "resolved_questions": prior_extras.get("resolved_questions") or [],
+            "custom_title": expedient_custom_title or prior_extras.get("custom_title"),
+            "object_description": object_description or prior_extras.get("object_description"),
+        },
+        forensic_report=forensic_dump,
+    )
+    pipeline_meta["dictamen_text"] = dictamen_text
+    draft_extras["workflow_state"] = pipeline_meta.get("workflow_state")
+    propagate_audit_trail_to_root(pipeline_meta)
+    sync_master_global_audit_trail(pipeline_meta)
+    if pipeline_meta.get("master_global_audit_trail"):
+        draft_extras["master_global_audit_trail"] = pipeline_meta["master_global_audit_trail"]
+    if pipeline_meta.get("global_audit_trail"):
+        draft_extras["global_audit_trail"] = pipeline_meta["global_audit_trail"]
+
+    cid = (case_id or "").strip()
+    if cid:
+        try:
+            from database.client import persist_orchestration_checkpoint
+
+            persist_orchestration_checkpoint(
+                cid,
+                pipeline_meta,
+                dictamen_text=dictamen_text,
+                status="awaiting_expert",
+            )
+        except Exception as exc:
+            _council_log(f"[ORQUESTADOR] Checkpoint RFI no persistido: {exc}")
+
+    return {
+        "dictamen_text": dictamen_text,
+        "forensic_report": forensic_dump,
+        "market_valuation_report": None,
+        "logistics_arbitrage_report": None,
+        "draft_extras": draft_extras,
+        "custom_title": expedient_custom_title,
+        "workflow_state": WORKFLOW_AWAITING_EXPERT,
+        "suggested_status": "awaiting_expert",
+        "status": "awaiting_expert",
+        "master_global_audit_trail": pipeline_meta.get("master_global_audit_trail"),
+        "global_audit_trail": pipeline_meta.get("global_audit_trail"),
+        "ai_connection_errors": ai_connection_errors,
+        "rfi_paused": True,
+        "orchestrator_halt": "RFI",
+    }
 
 
 def _merge_expedient_metadata(case_id: str, prior_case_extras: dict | None) -> dict:
@@ -647,7 +779,37 @@ class ExpertCouncilOrchestrator:
         prior_case_extras: dict | None = None,
     ) -> dict:
         print("[TEST RAG] Orquestador iniciado", flush=True)
+        try:
+            return self._run_investigation_pipeline(
+                object_description=object_description,
+                context_notes=context_notes,
+                image_paths=image_paths,
+                case_id=case_id,
+                legacy_agent=legacy_agent,
+                supplemental_instructions=supplemental_instructions,
+                prior_forensic_report=prior_forensic_report,
+                prior_case_extras=prior_case_extras,
+            )
+        except Exception as exc:
+            prior_extras = _merge_expedient_metadata(case_id, prior_case_extras)
+            return _build_fatal_pipeline_response(
+                case_id,
+                exc,
+                prior_extras=prior_extras,
+            )
 
+    def _run_investigation_pipeline(
+        self,
+        *,
+        object_description: str,
+        context_notes: str,
+        image_paths: list | None,
+        case_id: str,
+        legacy_agent: LocalAIAgent | None = None,
+        supplemental_instructions: str = "",
+        prior_forensic_report: dict | None = None,
+        prior_case_extras: dict | None = None,
+    ) -> dict:
         agent = legacy_agent or self.legacy_agent
         if agent is None:
             return {
@@ -768,6 +930,7 @@ class ExpertCouncilOrchestrator:
 
         expedient_custom_title = ""
         if parsed_forensic is not None:
+            parsed_forensic = deduplicate_forensic_expert_requests(parsed_forensic)
             expedient_custom_title = _resolve_expedient_title(parsed_forensic, fallback=object_description)
             _council_log(f"[FORENSE] Título de expediente — {expedient_custom_title}")
 
@@ -780,51 +943,19 @@ class ExpertCouncilOrchestrator:
             pending_rfi_requests = pending_actionable_requests(probe_meta, "")
         if parsed_forensic is not None and pending_rfi_requests:
             _council_log(
-                f"[RFI] Pausa — {len(pending_rfi_requests)} expert_request(s) sin resolver; tasador omitido"
+                f"[RFI] HALT orquestador — {len(pending_rfi_requests)} expert_request(s); "
+                "tasador y logística prohibidos hasta Mesa de Auditoría"
             )
-            forensic_dump = _forensic_report_dict(parsed_forensic)
-            dictamen_text = build_rfi_pause_dictamen(
-                pending_rfi_requests,
-                technical_summary=parsed_forensic.technical_summary or "",
+            return _orchestrator_halt_for_rfi(
+                parsed_forensic=parsed_forensic,
+                prior_extras=prior_extras,
+                expert_entries=expert_entries,
+                pending_rfi_requests=pending_rfi_requests,
+                expedient_custom_title=expedient_custom_title,
+                case_id=case_id,
+                object_description=object_description,
+                ai_connection_errors=ai_connection_errors,
             )
-            dictamen_text = _append_forensic_dictamen(dictamen_text, parsed_forensic)
-            dictamen_text = renumber_markdown_headers(dictamen_text)
-            draft_extras: dict = {
-                "domain_taxonomy": parsed_forensic.taxonomy_key,
-                "forensic_report": forensic_dump,
-                "cad_blueprint": _merge_cad_seed(parsed_forensic),
-                "object_description_hint": parsed_forensic.category_name,
-                "custom_title": expedient_custom_title,
-                "successful_queries": successful_queries,
-                "expert_evidence": expert_entries,
-                "workflow_state": WORKFLOW_AWAITING_EXPERT,
-                "suggested_status": "awaiting_expert",
-            }
-            pipeline_meta = apply_rfi_pause_to_metadata(
-                {
-                    **prior_extras,
-                    "forensic_report": forensic_dump,
-                    "expert_evidence": expert_entries,
-                    "question_answers": prior_extras.get("question_answers") or {},
-                    "resolved_questions": prior_extras.get("resolved_questions") or [],
-                },
-                forensic_report=forensic_dump,
-            )
-            draft_extras["workflow_state"] = pipeline_meta.get("workflow_state")
-            return {
-                "dictamen_text": dictamen_text,
-                "forensic_report": forensic_dump,
-                "market_valuation_report": None,
-                "logistics_arbitrage_report": None,
-                "draft_extras": draft_extras,
-                "custom_title": expedient_custom_title,
-                "workflow_state": WORKFLOW_AWAITING_EXPERT,
-                "suggested_status": "awaiting_expert",
-                "master_global_audit_trail": pipeline_meta.get("master_global_audit_trail"),
-                "global_audit_trail": pipeline_meta.get("global_audit_trail"),
-                "ai_connection_errors": ai_connection_errors,
-                "rfi_paused": True,
-            }
 
         _council_log("[CONSEJO 2/3] Inteligencia de mercado · RAG galería + catálogos web")
         try:
@@ -1043,6 +1174,21 @@ class ExpertCouncilOrchestrator:
         if expert_directive:
             context_notes = f"{expert_directive}\n\n{context_notes}"
         ai_connection_errors: list[str] = []
+        pending_recalc = pending_actionable_requests(metadata, dictamen_text)
+        if pending_recalc:
+            _council_log(
+                f"[RFI] Recálculo mercado bloqueado — {len(pending_recalc)} expert_request(s) pendientes"
+            )
+            return {
+                "dictamen_text": dictamen_text,
+                "market_valuation_report": prior_market or None,
+                "workflow_state": WORKFLOW_AWAITING_EXPERT,
+                "suggested_status": "awaiting_expert",
+                "status": metadata.get("status") or "awaiting_expert",
+                "ai_connection_errors": ai_connection_errors,
+                "rfi_paused": True,
+                "orchestrator_halt": "RFI",
+            }
         if isinstance(forensic_raw, dict) and forensic_raw:
             try:
                 parsed_forensic = ForensicReport.model_validate(forensic_raw)

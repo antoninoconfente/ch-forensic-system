@@ -36,7 +36,7 @@ FORENSIC_RFI_DIRECTIVE = """
 DIRECTIVA DE PETICIÓN DE DATOS (RFI):
 Si en Vía B faltan peso en báscula, medidas vitales en mm, foto macro imprescindible o la tipología es irreconocible, NO inventes los datos.
 Inyecta CADA duda como un ExpertRequest independiente en expert_requests (internal_reasoning + direct_question + request_type).
-Un ExpertRequest = una sola acción física. El workflow se pausa en AWAITING_EXPERT hasta respuesta en el canal reactivo.
+Un ExpertRequest = una sola acción física. El orquestador (no tú) pausa en AWAITING_EXPERT hasta respuesta en el canal reactivo.
 Si el dato ya consta en notas, expert_evidence o preguntas_resueltas, asúmelo y NO lo repitas en expert_requests.
 """
 

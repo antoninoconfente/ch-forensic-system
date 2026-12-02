@@ -395,6 +395,73 @@ def save_case(case: Case) -> Case:
         session.close()
 
 
+def persist_orchestration_checkpoint(
+    case_id: str,
+    metadata: dict,
+    *,
+    dictamen_text: str | None = None,
+    status: str | None = None,
+) -> bool:
+    """Persiste progreso parcial (RFI u otro halt) sin tocar evidencias en BD."""
+    cid = (case_id or "").strip()
+    if not cid:
+        return False
+    meta = dict(metadata or {})
+    case = get_case(cid)
+    if case is None:
+        return False
+    session = _session()
+    try:
+        row = session.scalar(
+            select(Case)
+            .options(selectinload(Case.gemology_records))
+            .where(Case.id == cid)
+        )
+        if row is None:
+            return False
+        if status:
+            row.status = status
+        if dictamen_text is not None:
+            row.dictamen_text = dictamen_text
+        for col in ("custom_brand", "custom_title", "object_description", "intake_notes", "context_notes"):
+            if col in meta and meta.get(col) is not None:
+                setattr(row, col, meta.get(col))
+        records = sorted(row.gemology_records or [], key=lambda r: r.id or 0)
+        if not records:
+            session.add(GemologyData(case_id=cid, raw_json={"_dossier": {}}))
+            session.flush()
+            records = sorted(row.gemology_records or [], key=lambda r: r.id or 0)
+        raw = dict(records[0].raw_json or {})
+        dossier = dict(raw.get("_dossier") or {})
+        for key in (
+            "forensic_report",
+            "market_valuation_report",
+            "logistics_arbitrage_report",
+            "cad_blueprint",
+            "question_answers",
+            "resolved_questions",
+            "domain_taxonomy",
+            "expert_evidence",
+            "global_audit_trail",
+            "master_global_audit_trail",
+            "workflow_state",
+            "successful_queries",
+        ):
+            if key in meta:
+                dossier[key] = meta.get(key)
+        raw["_dossier"] = dossier
+        records[0].raw_json = raw
+        session.commit()
+        print(f"[ORQUESTADOR] Checkpoint persistido en BD — {cid} · workflow={dossier.get('workflow_state')}", flush=True)
+        return True
+    except Exception as exc:
+        session.rollback()
+        print(f"[ORQUESTADOR] No se pudo persistir checkpoint ({cid}): {exc}", flush=True)
+        return False
+    finally:
+        session.close()
+
+
 def get_case(case_id: str) -> Case | None:
     session = _session()
     try:

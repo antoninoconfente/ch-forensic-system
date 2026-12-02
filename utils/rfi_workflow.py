@@ -8,6 +8,7 @@ WORKFLOW_AWAITING_EXPERT = "AWAITING_EXPERT"
 WORKFLOW_PROCESSING = "PROCESSING"
 WORKFLOW_COMPLETED = "COMPLETED"
 WORKFLOW_EN_EVALUACION = "EN_EVALUACION"
+WORKFLOW_ERROR = "ERROR"
 
 
 def unresolved_forensic_requests(metadata: dict | None, *, alerts_text: str = "") -> list[dict]:
@@ -31,7 +32,7 @@ def expert_rfi_channel_visible(metadata: dict | None) -> bool:
     """True solo en pausa RFI activa (canal reactivo de dudas en UI)."""
     meta = dict(metadata or {})
     ws = str(meta.get("workflow_state") or "").upper()
-    if ws in (WORKFLOW_PROCESSING, WORKFLOW_COMPLETED, WORKFLOW_EN_EVALUACION, "DICTAMINADO"):
+    if ws in (WORKFLOW_PROCESSING, WORKFLOW_COMPLETED, WORKFLOW_EN_EVALUACION, WORKFLOW_ERROR, "DICTAMINADO"):
         return False
     if str(meta.get("status") or "").lower() in ("dictaminado", "active", "archived", "consolidated"):
         return False
@@ -49,6 +50,21 @@ def apply_rfi_pause_to_metadata(metadata: dict, *, forensic_report: dict | None 
     trail = list(meta.get("global_audit_trail") or [])
     summary = f"{len(pending)} petición(es)" if pending else "peticiones estructuradas"
     stamp = f"[RFI] Tasación pausada — {summary} en «Resolución de dudas activas»"
+    if stamp not in trail:
+        trail.append(stamp)
+    meta["global_audit_trail"] = trail
+    return meta
+
+
+def apply_pipeline_error_to_metadata(metadata: dict, error_message: str) -> dict:
+    """Marca expediente en ERROR tras fallo fatal del orquestador (evita PROCESSING colgado)."""
+    meta = dict(metadata or {})
+    meta.pop("pending_rfi", None)
+    msg = str(error_message or "").strip() or "Error desconocido del pipeline"
+    meta["workflow_state"] = WORKFLOW_ERROR
+    meta["status"] = "error"
+    trail = list(meta.get("global_audit_trail") or [])
+    stamp = f"[ORQUESTADOR] Pipeline abortado — {msg[:480]}"
     if stamp not in trail:
         trail.append(stamp)
     meta["global_audit_trail"] = trail

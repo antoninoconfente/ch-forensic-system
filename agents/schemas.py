@@ -5,7 +5,7 @@ import time
 import unicodedata
 from typing import Literal, Self, Union
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 # Importes de tasación: el LLM puede devolver 750.0 o "750 €" sin tumbar validación.
 ValuationAmount = Union[float, str]
@@ -471,10 +471,9 @@ class ForensicReport(BaseModel):
     expert_requests: list[ExpertRequest] = Field(
         default_factory=list,
         description=(
-            "Lista ESTRICTA y DINÁMICA de preguntas directas al humano. Solicitar solo datos empíricos "
-            "(peso, mm, fotos macro). Prohibido incluir razonamientos o confirmaciones. El tamaño de la "
-            "lista debe ser exacto a la necesidad: 0 si no falta nada, 1 si falta una cosa, o 'N' si "
-            "faltan varias. No inventar relleno."
+            "Lista ESTRICTA y DINÁMICA de preguntas directas al humano (RFI). Solicitar solo datos empíricos "
+            "(peso, mm, fotos macro). El agente forense NO pausa el pipeline: el orquestador lee esta lista "
+            "y decide HALT. 0 ítems si no falta nada; N ítems atómicos si faltan varias mediciones."
         ),
     )
     global_audit_trail: list[str] = Field(
@@ -500,6 +499,13 @@ class ForensicReport(BaseModel):
             "Si no hay gemas secundarias ni pavé contable, deja la lista vacía []. No inventes piedras por defecto."
         ),
     )
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def missing_data(self) -> list[ExpertRequest]:
+        """Alias legible roadmap 2.1: datos físicos bloqueantes (= expert_requests activos)."""
+        return list(self.expert_requests or [])
+
     @field_validator("global_audit_trail", mode="before")
     @classmethod
     def coerce_global_audit_trail(cls, value):
@@ -653,6 +659,21 @@ def serial_decoding_dict(report: ForensicReport | dict) -> dict[str, str]:
             return {k: str(sd.get(k) or "").strip() for k in SERIAL_DECODING_FIELD_KEYS}
         data = forensic.get("key_attributes") or {}
     return {k: str(data.get(k) or "").strip() for k in SERIAL_DECODING_FIELD_KEYS}
+
+
+def deduplicate_forensic_expert_requests(report: ForensicReport) -> ForensicReport:
+    """Colapsa expert_requests duplicadas (misma direct_question normalizada)."""
+    seen: set[str] = set()
+    kept: list[ExpertRequest] = []
+    for req in report.expert_requests or []:
+        key = expert_request_direct_question(req).casefold()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        kept.append(req)
+    if len(kept) == len(report.expert_requests or []):
+        return report
+    return report.model_copy(update={"expert_requests": kept})
 
 
 class TaxonomyGuess(BaseModel):

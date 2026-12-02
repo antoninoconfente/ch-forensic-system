@@ -43,6 +43,7 @@ from agents.forensic_prompts import (
     VISUAL_ANCHORING_DIRECTIVE,
 )
 from agents.schemas import (
+    ExpertRequest,
     ForensicReport,
     SynthesizedRubric,
     TaxonomyGuess,
@@ -85,6 +86,44 @@ def _strip_json_fence(raw: str) -> str:
 def _parse_model_json(raw: str, model_cls):
     payload = json.loads(_strip_json_fence(raw))
     return model_cls.model_validate(payload)
+
+
+def _lenient_forensic_report_from_json(
+    raw: str,
+    *,
+    taxonomy_key: str,
+    category_name: str,
+    display_name: str,
+) -> ForensicReport | None:
+    """Recupera informe parcial si falla validación estricta (descarta expert_requests inválidos)."""
+    try:
+        payload = json.loads(_strip_json_fence(raw))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    reqs = payload.get("expert_requests") or []
+    valid_reqs: list[dict] = []
+    if isinstance(reqs, list):
+        for item in reqs:
+            if not isinstance(item, dict):
+                continue
+            try:
+                valid_reqs.append(ExpertRequest.model_validate(item).model_dump())
+            except ValidationError:
+                continue
+    payload["expert_requests"] = valid_reqs
+    payload.setdefault("taxonomy_key", taxonomy_key)
+    payload.setdefault("category_name", category_name or display_name)
+    seed = str(payload.get("category_name") or category_name or display_name or "Pieza").strip()
+    payload.setdefault("suggested_title", " ".join(seed.split()[:6]))
+    try:
+        report = ForensicReport.model_validate(payload)
+    except ValidationError:
+        return None
+    if report.taxonomy_key != taxonomy_key:
+        report = report.model_copy(update={"taxonomy_key": taxonomy_key})
+    return report
 
 
 class UniversalForensicAgent:
@@ -478,9 +517,22 @@ class UniversalForensicAgent:
                     raw = self._generate_json(system, prompt + repair_suffix, image_paths)
                     if not raw:
                         _forensic_log(f"[FORENSE B] Informe no cumple esquema: {exc}")
-                        return None
+                        return _lenient_forensic_report_from_json(
+                            raw if isinstance(raw, str) else "",
+                            taxonomy_key=taxonomy_key,
+                            category_name=category_name,
+                            display_name=display_name,
+                        )
                     continue
-                _forensic_log(f"[FORENSE B] Informe no cumple esquema: {exc}")
+                _forensic_log(f"[FORENSE B] Informe no cumple esquema; intento leniente: {exc}")
+                partial = _lenient_forensic_report_from_json(
+                    raw,
+                    taxonomy_key=taxonomy_key,
+                    category_name=category_name,
+                    display_name=display_name,
+                )
+                if partial is not None:
+                    return partial
                 return None
         return None
 
@@ -511,6 +563,7 @@ class UniversalForensicAgent:
             except Exception as exc:
                 _forensic_log(f"[FORENSE] Inferencia JSON intento {attempt + 1}: {exc}")
                 if attempt >= 2:
-                    raise GeminiAPIError(str(exc)) from exc
+                    _forensic_log(f"[FORENSE] Inferencia JSON agotada (sin excepción de flujo): {exc}")
+                    return None
                 time.sleep(2 * (attempt + 1))
         return None
