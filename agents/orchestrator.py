@@ -47,6 +47,7 @@ from utils.expert_evidence import (
     normalize_expert_evidence,
 )
 from utils.gemini_api import GeminiAPIError, append_api_metrics_lines
+from utils.lens_search import get_visual_context
 from utils.markdown_format import renumber_markdown_headers
 from utils.user_notify import notify_ai_error
 from src.research.ai_agent import LocalAIAgent
@@ -1033,6 +1034,13 @@ class ExpertCouncilOrchestrator:
         ai_connection_errors: list[str] = []
 
         _council_log("[CONSEJO 1/3] Agente forense universal · protocolo y peritaje multimodal")
+
+        # 1.5 [NUEVO] Inyección de Inteligencia Visual
+        lens_context = get_visual_context(paths)
+        if lens_context:
+            context_notes = f"{lens_context}\n\n{context_notes}"
+            _council_log("[VISIÓN] Búsqueda inversa completada e inyectada al Forense.")
+
         try:
             forensic_report = self.forensic_agent.appraise(
                 object_description,
