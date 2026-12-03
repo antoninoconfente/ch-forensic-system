@@ -1,30 +1,41 @@
 import json
 import base64
 import requests
+import io
+from PIL import Image
 
 def get_visual_context(image_paths: list[str]) -> str:
-    """Hace una búsqueda inversa de la primera imagen usando Serper.dev (Google Lens)"""
+    """Hace una búsqueda inversa de la primera imagen usando Serper.dev (Google Lens) con compresión."""
     api_key = "6b08c448c04ba41fdae40499aedd32a3102aa1fa"
     if not image_paths:
         return ""
 
-    image_path = image_paths[0]  # Usamos la imagen principal para la búsqueda visual
+    image_path = image_paths[0]
     try:
-        with open(image_path, "rb") as image_file:
-            encoded_image = base64.b64encode(image_file.read()).decode("utf-8")
+        # Abrir y comprimir la imagen para evitar errores 400 Payload Too Large
+        with Image.open(image_path) as img:
+            # Convertir a RGB si es necesario (ej. PNG con transparencia)
+            if img.mode != 'RGB':
+                img = img.convert('RGB')
+            # Redimensionar manteniendo proporción (max 1024px)
+            img.thumbnail((1024, 1024))
+
+            # Guardar en memoria como JPEG
+            buffer = io.BytesIO()
+            img.save(buffer, format="JPEG", quality=85)
+            encoded_image = base64.b64encode(buffer.getvalue()).decode("utf-8")
 
         url = "https://google.serper.dev/lens"
         payload = json.dumps({"image": f"data:image/jpeg;base64,{encoded_image}"})
         headers = {
-            "X-API-KEY": api_key,
-            "Content-Type": "application/json",
+            'X-API-KEY': api_key,
+            'Content-Type': 'application/json'
         }
 
-        response = requests.post(url, headers=headers, data=payload, timeout=10)
+        response = requests.post(url, headers=headers, data=payload, timeout=15)
         response.raise_for_status()
         data = response.json()
 
-        # Extraer los títulos visuales más relevantes
         visual_matches = data.get("visualMatches", [])
         if not visual_matches:
             return ""
