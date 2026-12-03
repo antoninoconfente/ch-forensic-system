@@ -7,7 +7,7 @@ from PIL import Image
 from database.client import supabase
 
 def get_visual_context(image_paths: list[str]) -> str:
-    """Sube la imagen a Supabase Storage, genera una URL firmada de 60s y consulta Serper Lens."""
+    """Sube la imagen a Supabase Storage, genera una URL firmada de 60s (absoluta) y consulta Serper Lens."""
     api_key = os.environ.get("SERPER_API_KEY", "6b08c448c04ba41fdae40499aedd32a3102aa1fa")
 
     if not image_paths or not supabase:
@@ -16,9 +16,10 @@ def get_visual_context(image_paths: list[str]) -> str:
     image_path = image_paths[0]
     temp_object_path = f"lens_temp/lens_{uuid.uuid4().hex[:8]}.jpg"
     bucket_name = os.environ.get("SUPABASE_BUCKET", "evidence")
+    supabase_url = os.environ.get("SUPABASE_URL", "")
 
     try:
-        # 1. Comprimir imagen en memoria para subida rápida a Supabase
+        # 1. Comprimir imagen en memoria para subida rápida
         with Image.open(image_path) as img:
             if img.mode != 'RGB':
                 img = img.convert('RGB')
@@ -27,24 +28,36 @@ def get_visual_context(image_paths: list[str]) -> str:
             img.save(buffer, format="JPEG", quality=85)
             buffer.seek(0)
 
-        # 2. Subir imagen temporal al bucket de Supabase
+        # 2. Subir imagen temporal
         res = supabase.storage.from_(bucket_name).upload(
             temp_object_path,
             buffer.read(),
             file_options={"content-type": "image/jpeg", "upsert": "true"}
         )
 
-        # 3. Generar URL firmada de corta duración (60 segundos)
+        # 3. Generar URL firmada de corta duración
         signed_url_res = supabase.storage.from_(bucket_name).create_signed_url(
             temp_object_path,
-            60  # La URL se autodestruye en 60 segundos
+            60
         )
-        public_url = signed_url_res.get("signedURL") or signed_url_res.get("signedUrl")
 
-        if not public_url:
-            raise ValueError("No se pudo generar la URL firmada de Supabase.")
+        # Obtener el string de la URL (intentar varias claves comunes del SDK)
+        raw_url = signed_url_res.get("signedURL") or signed_url_res.get("signedUrl") or signed_url_res.get("signed_url")
 
-        # 4. Enviar la URL firmada a Serper Lens
+        if not raw_url:
+            raise ValueError(f"No se encontró la URL firmada en la respuesta: {signed_url_res}")
+
+        # 3.5 [CRÍTICO] Forzar URL absoluta si es relativa
+        if raw_url.startswith("/"):
+            if not supabase_url:
+                raise ValueError("Falta SUPABASE_URL en el entorno para completar el path relativo.")
+            public_url = f"{supabase_url.rstrip('/')}{raw_url}"
+        else:
+            public_url = raw_url
+
+        print(f"[VISIÓN TRACE] URL pública generada para Lens: {public_url}")
+
+        # 4. Enviar a Serper Lens
         url = "https://google.serper.dev/lens"
         payload = json.dumps({"url": public_url})
         headers = {
@@ -56,11 +69,12 @@ def get_visual_context(image_paths: list[str]) -> str:
         response.raise_for_status()
         data = response.json()
 
-        # 5. Borrar la imagen temporal de Supabase inmediatamente para mantener limpio el bucket
+        # 5. Limpieza
         supabase.storage.from_(bucket_name).remove([temp_object_path])
 
         visual_matches = data.get("visualMatches", [])
         if not visual_matches:
+            print("[VISIÓN TRACE] Lens devolvió 200 pero 0 visualMatches.")
             return ""
 
         top_matches = [match.get("title") for match in visual_matches[:5] if match.get("title")]
@@ -75,7 +89,6 @@ def get_visual_context(image_paths: list[str]) -> str:
 
     except Exception as e:
         print(f"[LENS FALLBACK] Error en búsqueda visual vía Supabase: {e}")
-        # Intentar limpieza de emergencia en caso de fallo
         try:
             supabase.storage.from_(bucket_name).remove([temp_object_path])
         except:
