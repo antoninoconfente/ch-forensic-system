@@ -756,56 +756,71 @@ def _seal_investigation_completion(
 
 
 def _append_market_dictamen(dictamen_text: str, report: MarketValuationReport | None) -> str:
-    if report is None or str(dictamen_text).startswith("[ERR"):
+    if not report:
         return dictamen_text
-    cur = report.currency or "EUR"
-    low = format_valuation_amount(report.estimated_value_low, currency=cur)
-    high = format_valuation_amount(report.estimated_value_high, currency=cur)
-    ceiling = format_valuation_amount(report.recommended_acquisition_ceiling, currency=cur)
-    block = (
-        "\n\n---\n"
-        "### 💹 INTELIGENCIA DE MERCADO (RAG + COMPARABLES)\n"
-        f"- **Rango:** {low} — {high}\n"
-        f"- **Techo adquisición:** {ceiling}\n"
-        f"- **Demanda:** {report.demand_trend}\n\n"
-        f"{report.pricing_rationale}\n"
-    )
-    if report.internal_precedents_used:
-        block += "\n**Precedentes internos CH:**\n"
-        block += "\n".join(
-            f"{i}. {c.title}: {c.similarity_or_relevance}"
-            for i, c in enumerate(report.internal_precedents_used, 1)
-        )
-        block += "\n"
-    marcador = _MARKET_DICTAMEN_MARKER
-    if marcador in dictamen_text:
-        dictamen_text = dictamen_text.split(marcador, 1)[0]
+
+    marcador_mercado = "## 📈 INTELIGENCIA DE MERCADO Y ARBITRAJE"
+    if marcador_mercado in dictamen_text:
+        dictamen_text = dictamen_text.split(marcador_mercado)[0]
+
+    block = f"""
+{marcador_mercado}
+
+**⚖️ Veredicto de Inversión:** 
+{getattr(report, 'investment_verdict', 'Pendiente de análisis de inversión.')}
+
+### 💶 Métricas Financieras ({report.currency})
+| Indicador | Importe | Notas |
+| :--- | :--- | :--- |
+| **Valor de Mercado** | {report.estimated_value_low} - {report.estimated_value_high} | Precio realista estimado en mercado secundario. |
+| **Techo Adquisición**| **{report.recommended_acquisition_ceiling}** | No superar este coste para garantizar margen. |
+| **Impacto Estado** | {getattr(report, 'conservation_impact_note', 'N/A')} | Penalización o plusvalía por estado de conservación. |
+
+### 🌡️ Termómetro del Mercado
+* **Nivel de Demanda:** {report.demand_trend}
+* **Liquidez estimada:** {getattr(report, 'liquidity_speed', 'N/A')}
+* **Confianza Tasación:** {getattr(report, 'confidence_score', 'N/A')}%
+
+**📝 Justificación y Análisis de Valor:**
+{report.pricing_rationale}
+"""
     return f"{dictamen_text.rstrip()}\n\n{block}"
 
 
 def _append_forensic_dictamen(dictamen_text: str, report: ForensicReport) -> str:
     if str(dictamen_text).startswith("[ERR"):
         return dictamen_text
-    block = (
-        "\n\n---\n"
-        "### 🔬 PERITAJE FORENSE UNIVERSAL (CONSEJO DE EXPERTOS)\n"
-        f"- **Taxonomía:** {report.taxonomy_key}\n"
-        f"- **Categoría:** {report.category_name}\n"
-        f"- **Confianza:** {report.confidence_score}%\n\n"
-        f"{report.technical_summary}\n"
-    )
-    if report.anomalies_detected:
-        block += "\n**Anomalías detectadas:**\n"
-        block += "\n".join(f"{i}. {a}" for i, a in enumerate(report.anomalies_detected, 1))
-        block += "\n"
-    if report.expert_requests:
-        block += "\n**Peticiones al perito:**\n"
-        block += "\n".join(
-            f"{i}. {r.direct_question}" for i, r in enumerate(report.expert_requests, 1)
-        )
-        block += "\n"
+
+    marcador_forense = "## 🔎 PERITAJE FORENSE Y FICHA TÉCNICA"
+    if marcador_forense in dictamen_text:
+        dictamen_text = dictamen_text.split(marcador_forense)[0]
+
+    # Formatear listas a texto limpio
+    materiales = ", ".join(report.primary_materials) if report.primary_materials else "No especificados"
+    anomalias = ", ".join(report.anomalies_detected) if report.anomalies_detected else "Ninguna detectada"
+
+    block = f"""
+{marcador_forense}
+
+**{report.suggested_title}**
+
+### 📋 Especificaciones Físicas
+| Característica | Detalle |
+| :--- | :--- |
+| **Categoría / Tipo** | {report.category_name} - {report.item_type} |
+| **Materiales y Ley**  | {materiales} (Pureza: {report.purity_or_grade or 'N/A'}) |
+| **Peso / Medidas**| {report.peso_gramos or 'N/A'} gr / {report.dimensions_mm or 'N/A'} |
+| **Identificación**    | Serie/Ref visible: {'Sí' if report.has_factory_serial else 'No'} |
+
+**⚠️ Estado de Conservación y Anomalías:**
+{anomalias}
+
+**📝 Resumen Técnico:**
+{report.technical_summary}
+"""
+    # Mantener el apéndice de la serie si existe
     block += _forensic_serial_dictamen_appendix(report)
-    return f"{dictamen_text.rstrip()}{block}"
+    return f"{dictamen_text.rstrip()}\n\n{block}"
 
 
 def _logistics_intelligence_block(report: LogisticsArbitrageReport | None) -> str:

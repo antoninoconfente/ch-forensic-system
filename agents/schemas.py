@@ -963,6 +963,30 @@ class MarketValuationReport(BaseModel):
     valuation_high: ValuationAmount = ""
     valuation_currency: str = ""
     acquisition_ceiling: ValuationAmount = ""
+    investment_verdict: str = Field(
+        default="",
+        description=(
+            "Veredicto de Inversión: Recomendación final de 2 líneas "
+            "(ej. pieza estable, oportunidad especulativa, alto riesgo)."
+        ),
+    )
+    conservation_impact_note: str = Field(
+        default="",
+        description=(
+            "Impacto de Conservación: Penalización o plusvalía estimada por el estado "
+            "(ej. -15% por esfera restaurada)."
+        ),
+    )
+    liquidity_speed: str = Field(
+        default="Media",
+        description="Liquidez: Velocidad estimada de venta (ej. Alta (1-4 semanas), Baja (meses)).",
+    )
+    confidence_score: int = Field(
+        default=80,
+        ge=0,
+        le=100,
+        description="Confianza de la tasación en base a los comparables encontrados.",
+    )
     demand_trend: str = ""
     internal_precedents_used: list[MarketComparable] = Field(
         default_factory=list,
