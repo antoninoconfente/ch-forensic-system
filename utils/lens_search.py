@@ -8,8 +8,9 @@ from PIL import Image, ImageChops
 from database.client import supabase
 
 def get_visual_context(image_paths: list[str]) -> str:
-    """Sube la imagen a Supabase Storage con Auto-Crop, genera una URL absoluta y consulta Serper Lens."""
-    api_key = os.environ.get("SERPER_API_KEY", "6b08c448c04ba41fdae40499aedd32a3102aa1fa")
+    """Sube la imagen a Supabase Storage con Auto-Crop, genera una URL absoluta y consulta SerpApi (Google Lens)."""
+    # Nueva API Key de SerpApi inyectada directamente
+    api_key = "dc551cfa513bb6d364a342fa1baea27f78067a02c860535eaff469e0e6519df2"
     
     if not image_paths or not supabase:
         return ""
@@ -33,7 +34,7 @@ def get_visual_context(image_paths: list[str]) -> str:
             if bbox:
                 img = img.crop(bbox)
                 
-            # Calidad óptima para Lens (max 1024px)
+            # Calidad óptima para SerpApi (max 1024px)
             img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
             buffer = io.BytesIO()
             img.save(buffer, format="JPEG", quality=90)
@@ -60,37 +61,38 @@ def get_visual_context(image_paths: list[str]) -> str:
         else:
             public_url = raw_url
             
-        print(f"[VISIÓN TRACE] URL Lens (1024px, quality=90): {public_url}")
+        print(f"[VISIÓN TRACE] URL SerpApi Lens (1024px, quality=90): {public_url}")
             
-        # 4. Enviar a Serper
-        url = "https://google.serper.dev/lens"
-        payload = json.dumps({"url": public_url})
-        headers = {
-            'X-API-KEY': api_key,
-            'Content-Type': 'application/json'
+        # 4. Enviar a SerpApi (Engine: google_lens)
+        endpoint = "https://serpapi.com/search"
+        params = {
+            "engine": "google_lens",
+            "url": public_url,
+            "api_key": api_key
         }
         
-        response = requests.post(url, headers=headers, data=payload, timeout=20)
+        response = requests.get(endpoint, params=params, timeout=20)
         response.raise_for_status()
         data = response.json()
         
         # 5. Limpieza con Retraso Crítico
-        # Damos 2 segundos para asegurar que los workers de Lens en Google descargaron la imagen.
+        # Damos 2 segundos para asegurar que los workers de SerpApi descargaron la imagen.
         time.sleep(2)
         try:
             supabase.storage.from_(bucket_name).remove([temp_object_path])
         except Exception as e:
             print(f"[VISIÓN TRACE] Advertencia al borrar caché de Lens: {e}")
         
-        visual_matches = data.get("visualMatches", [])
+        # Extraer coincidencias visuales del JSON de SerpApi
+        visual_matches = data.get("visual_matches", [])
         if not visual_matches:
-            print("[VISIÓN TRACE] Lens devolvió 200 pero 0 visualMatches.")
+            print("[VISIÓN TRACE] SerpApi devolvió 200 pero 0 visual_matches.")
             return ""
             
         top_matches = [match.get("title") for match in visual_matches[:5] if match.get("title")]
         
         context_block = (
-            "\n[CONTEXTO VISUAL AUTOMÁTICO (BÚSQUEDA INVERSA)]\n"
+            "\n[CONTEXTO VISUAL AUTOMÁTICO (BÚSQUEDA INVERSA - SERPAPI)]\n"
             "Los registros fotográficos coinciden en bases de datos externas con las siguientes descripciones:\n"
             f"- {', '.join(top_matches)}\n"
             "Utiliza estas coincidencias para identificar la marca, modelo o autor exacto si no son visibles a simple vista en la pieza.\n"
@@ -98,5 +100,5 @@ def get_visual_context(image_paths: list[str]) -> str:
         return context_block
         
     except Exception as e:
-        print(f"[LENS FALLBACK] Error: {e}")
+        print(f"[LENS FALLBACK] Error con SerpApi: {e}")
         return ""
