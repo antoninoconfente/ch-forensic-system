@@ -1347,9 +1347,11 @@ class ExpertCouncilOrchestrator:
             context_notes = f"{expert_directive}\n\n{context_notes}"
         ai_connection_errors: list[str] = []
         pending_recalc = pending_actionable_requests(metadata, dictamen_text)
-        if pending_recalc:
+
+        # Bypass inteligente: Si hay preguntas pero el usuario aportó evidencia, forzamos el paso.
+        if pending_recalc and not expert_directive:
             _council_log(
-                f"[RFI] Recálculo mercado bloqueado — {len(pending_recalc)} expert_request(s) pendientes"
+                f"[RFI] Recálculo mercado bloqueado — {len(pending_recalc)} expert_request(s) pendientes sin respuesta"
             )
             return {
                 "dictamen_text": dictamen_text,
@@ -1361,6 +1363,8 @@ class ExpertCouncilOrchestrator:
                 "rfi_paused": True,
                 "orchestrator_halt": "RFI",
             }
+        elif pending_recalc and expert_directive:
+            _council_log("[RFI] Bypass de barrera: Evidencia experta detectada. Desbloqueando recálculo de mercado.")
         if isinstance(forensic_raw, dict) and forensic_raw:
             try:
                 parsed_forensic = ForensicReport.model_validate(forensic_raw)
