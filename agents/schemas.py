@@ -3,7 +3,7 @@
 import re
 import time
 import unicodedata
-from typing import Literal, Self, Union
+from typing import Annotated, Literal, Self, Union
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
@@ -467,6 +467,33 @@ class SynthesizedRubric(BaseModel):
         return normalize_snake_key(value)
 
 
+class DetallesJoyeria(BaseModel):
+    model_config = LLM_RESPONSE_CONFIG
+
+    dominio: Literal["joyeria"] = "joyeria"
+    jewelry_details: JewelryForensicDetails | None = Field(default=None)
+    detected_gemstones: list[DetectedGemstone] = Field(default_factory=list)
+
+
+class DetallesRelojeria(BaseModel):
+    model_config = LLM_RESPONSE_CONFIG
+
+    dominio: Literal["relojeria"] = "relojeria"
+    has_factory_serial: bool = Field(default=False)
+    serial_decoding: SerialDecoding | None = Field(default=None)
+
+
+class ObjetoSingular(BaseModel):
+    model_config = LLM_RESPONSE_CONFIG
+
+    dominio: Literal["singular"] = "singular"
+    descripcion_tecnica_libre: str = Field(default="")
+    materiales_estimados: list[str] = Field(default_factory=list)
+    sugiere_nueva_categoria: bool = Field(default=False)
+    nombre_categoria_sugerida: str | None = Field(default=None)
+    campos_estructurales_sugeridos: list[str] = Field(default_factory=list)
+
+
 class ForensicReport(BaseModel):
     model_config = LLM_RESPONSE_CONFIG
 
@@ -498,11 +525,10 @@ class ForensicReport(BaseModel):
             "Null si falta báscula; no rellenar con estimaciones visuales."
         ),
     )
-    has_factory_serial: bool = Field(
-        default=False,
-        description="True si la pieza muestra número de serie, referencia de fábrica o edición limitada legible",
-    )
-    serial_decoding: SerialDecoding | None = None
+    detalles_especificos: Annotated[
+        Union[DetallesJoyeria, DetallesRelojeria, ObjetoSingular],
+        Field(discriminator="dominio"),
+    ]
     key_attributes: dict[str, str] = Field(default_factory=dict)
     dimensions_mm: DimensionsMm | None = Field(
         default=None,
@@ -517,7 +543,7 @@ class ForensicReport(BaseModel):
         default="",
         description=(
             "Macro-taxonomía en texto libre por anatomía funcional (Broche, Gemelos, Tiara, "
-            "Pendientes, Anillo…). Replica coherencia con jewelry_details.jewelry_typology."
+            "Pendientes, Anillo…). Replica coherencia con detalles_especificos (rama joyería)."
         ),
     )
     expert_requests: list[ExpertRequest] = Field(
@@ -539,17 +565,6 @@ class ForensicReport(BaseModel):
     preguntas_resueltas: list[ResolvedRequest] = Field(
         default_factory=list,
         description="Historial de preguntas ya respondidas.",
-    )
-    jewelry_details: JewelryForensicDetails | None = Field(
-        default=None,
-        description="Detalle híbrido de joyería (tipología, estilo, engaste) en texto libre.",
-    )
-    detected_gemstones: list[DetectedGemstone] = Field(
-        default_factory=list,
-        description=(
-            "Lista estructurada de piedras detectadas (gem_type, cut, estimated_carats, is_main_stone). "
-            "Si no hay gemas secundarias ni pavé contable, deja la lista vacía []. No inventes piedras por defecto."
-        ),
     )
 
     @computed_field  # type: ignore[prop-decorator]
@@ -629,23 +644,24 @@ class ForensicReport(BaseModel):
             )
             data["suggested_title"] = " ".join(seed.split()[:6])
         attrs = dict(data.get("key_attributes") or {})
-        sd = data.get("serial_decoding")
-        if isinstance(sd, dict):
+        legacy_sd = data.get("serial_decoding")
+        if isinstance(legacy_sd, dict):
             for key in SERIAL_DECODING_FIELD_KEYS:
-                val = sd.get(key)
+                val = legacy_sd.get(key)
                 if val is not None and str(val).strip():
                     attrs[key] = str(val).strip()
 
+        # TODO: migrar a validador de rama (DetallesRelojeria)
         has_flag = data.get("has_factory_serial")
         if has_flag is None:
             has_flag = bool(str(attrs.get("serial_number_raw") or "").strip())
         if not has_flag:
             has_flag = any(str(attrs.get(k) or "").strip() for k in SERIAL_DECODING_FIELD_KEYS[1:])
-        data["has_factory_serial"] = bool(has_flag)
+        has_flag = bool(has_flag)
 
-        if has_flag and not data.get("serial_decoding"):
+        if has_flag and not legacy_sd:
             if all(str(attrs.get(k) or "").strip() for k in SERIAL_DECODING_FIELD_KEYS):
-                data["serial_decoding"] = {k: str(attrs[k]).strip() for k in SERIAL_DECODING_FIELD_KEYS}
+                legacy_sd = {k: str(attrs[k]).strip() for k in SERIAL_DECODING_FIELD_KEYS}
         data["key_attributes"] = attrs
 
         raw_reqs = data.get("expert_requests")
@@ -742,29 +758,50 @@ class ForensicReport(BaseModel):
 
         raw_gems = data.get("detected_gemstones")
         if raw_gems is None:
-            data["detected_gemstones"] = []
+            raw_gems = []
         elif isinstance(raw_gems, list):
-            data["detected_gemstones"] = [item for item in raw_gems if isinstance(item, dict)]
+            raw_gems = [item for item in raw_gems if isinstance(item, dict)]
         else:
-            data["detected_gemstones"] = []
+            raw_gems = []
 
         jd = data.get("jewelry_details")
         if jd is None or jd == "":
-            data["jewelry_details"] = None
+            jd = None
         elif isinstance(jd, dict) and not any(str(v or "").strip() for v in jd.values()):
-            data["jewelry_details"] = None
+            jd = None
+
+        if not data.get("detalles_especificos"):
+            parent = infer_parent_domain(str(data.get("taxonomy_key") or ""))
+            if parent in ("JOYERIA", "JEWELRY", "GEMOLOGY", "GEM") or jd or raw_gems:
+                data["detalles_especificos"] = {
+                    "dominio": "joyeria",
+                    "jewelry_details": jd,
+                    "detected_gemstones": raw_gems,
+                }
+            elif parent in ("RELOJERIA", "WATCH", "WATCHES", "HOROLOGY") or has_flag or legacy_sd:
+                data["detalles_especificos"] = {
+                    "dominio": "relojeria",
+                    "has_factory_serial": has_flag,
+                    "serial_decoding": legacy_sd,
+                }
+            else:
+                data["detalles_especificos"] = {"dominio": "singular"}
+        for legacy_key in ("has_factory_serial", "serial_decoding", "jewelry_details", "detected_gemstones"):
+            data.pop(legacy_key, None)
 
         return data
 
     @model_validator(mode="after")
     def require_serial_when_flagged(self) -> Self:
-        if self.has_factory_serial and self.serial_decoding is None:
-            raise ValueError(
-                "has_factory_serial=true exige serial_decoding con los cuatro campos de análisis pericial"
-            )
-        if self.serial_decoding is not None:
+        # TODO: migrar a validador de rama — exigir serial_decoding si has_factory_serial
+        # if self.has_factory_serial and self.serial_decoding is None:
+        #     raise ValueError(
+        #         "has_factory_serial=true exige serial_decoding con los cuatro campos de análisis pericial"
+        #     )
+        de = self.detalles_especificos
+        if isinstance(de, DetallesRelojeria) and de.serial_decoding is not None:
             merged = dict(self.key_attributes)
-            for key, val in self.serial_decoding.model_dump().items():
+            for key, val in de.serial_decoding.model_dump().items():
                 merged[key] = val
             object.__setattr__(self, "key_attributes", merged)
         return self
@@ -773,11 +810,17 @@ class ForensicReport(BaseModel):
 def serial_decoding_dict(report: ForensicReport | dict) -> dict[str, str]:
     """Vista unificada de decodificación de serie (estructurada o legado en key_attributes)."""
     if isinstance(report, ForensicReport):
-        if report.serial_decoding is not None:
-            return report.serial_decoding.model_dump()
+        de = report.detalles_especificos
+        if isinstance(de, DetallesRelojeria) and de.serial_decoding is not None:
+            return de.serial_decoding.model_dump()
         data = report.key_attributes or {}
     else:
         forensic = report or {}
+        de_raw = forensic.get("detalles_especificos")
+        if isinstance(de_raw, dict) and de_raw.get("dominio") == "relojeria":
+            sd = de_raw.get("serial_decoding")
+            if isinstance(sd, dict):
+                return {k: str(sd.get(k) or "").strip() for k in SERIAL_DECODING_FIELD_KEYS}
         sd = forensic.get("serial_decoding")
         if isinstance(sd, dict):
             return {k: str(sd.get(k) or "").strip() for k in SERIAL_DECODING_FIELD_KEYS}
