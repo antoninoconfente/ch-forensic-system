@@ -635,6 +635,25 @@ def _merge_cad_seed(report: ForensicReport) -> dict:
     return cad
 
 
+_MARKET_DICTAMEN_MARKER = "INTELIGENCIA DE MERCADO"
+
+
+def _strip_prior_market_section(text: str, marker: str = _MARKET_DICTAMEN_MARKER) -> str:
+    if not text or marker not in text:
+        return str(text or "")
+    return str(text).split(marker, 1)[0].rstrip()
+
+
+def _merge_market_intelligence_into_notes(notes: str, report: MarketValuationReport | None) -> str:
+    if report is None:
+        return notes
+    block = _market_intelligence_block(report)
+    if not block:
+        return notes
+    cleaned = _strip_prior_market_section(notes)
+    return f"{cleaned}\n\n{block}"
+
+
 def _market_intelligence_block(report: MarketValuationReport | None) -> str:
     if report is None:
         return ""
@@ -758,7 +777,10 @@ def _append_market_dictamen(dictamen_text: str, report: MarketValuationReport | 
             for i, c in enumerate(report.internal_precedents_used, 1)
         )
         block += "\n"
-    return f"{dictamen_text.rstrip()}{block}"
+    marcador = _MARKET_DICTAMEN_MARKER
+    if marcador in dictamen_text:
+        dictamen_text = dictamen_text.split(marcador, 1)[0]
+    return f"{dictamen_text.rstrip()}\n\n{block}"
 
 
 def _append_forensic_dictamen(dictamen_text: str, report: ForensicReport) -> str:
@@ -1102,7 +1124,7 @@ class ExpertCouncilOrchestrator:
                 market_report = merge_market_audit_trail(
                     prior_extras.get("market_valuation_report"), market_report
                 )
-            enriched_notes = f"{enriched_notes}\n\n{_market_intelligence_block(market_report)}"
+            enriched_notes = _merge_market_intelligence_into_notes(enriched_notes, market_report)
             if web_context:
                 enriched_notes = f"{enriched_notes}\n\n[CONTEXTO WEB DE MERCADO]\n{web_context}"
 
@@ -1366,7 +1388,7 @@ class ExpertCouncilOrchestrator:
 
         notes_for_legacy = context_notes
         if market_report is not None:
-            notes_for_legacy = f"{context_notes}\n\n{_market_intelligence_block(market_report)}"
+            notes_for_legacy = _merge_market_intelligence_into_notes(context_notes, market_report)
         if web_context:
             notes_for_legacy = f"{notes_for_legacy}\n\n[CONTEXTO WEB DE MERCADO]\n{web_context}"
 

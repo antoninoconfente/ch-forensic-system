@@ -3,7 +3,7 @@
 import re
 import time
 import unicodedata
-from typing import Annotated, Literal, Self, Union
+from typing import Annotated, Any, Literal, Self, Union
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
@@ -529,7 +529,7 @@ class ForensicReport(BaseModel):
         Union[DetallesJoyeria, DetallesRelojeria, ObjetoSingular],
         Field(discriminator="dominio"),
     ]
-    key_attributes: dict[str, str] = Field(default_factory=dict)
+    key_attributes: dict[str, Any] = Field(default_factory=dict)
     dimensions_mm: DimensionsMm | None = Field(
         default=None,
         description="Milímetros verificados. Null o campos null si no hay medición fiable.",
