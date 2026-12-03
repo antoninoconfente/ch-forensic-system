@@ -1329,6 +1329,7 @@ class ExpertCouncilOrchestrator:
         dictamen_text: str,
         case_folder: str,
         legacy_agent: LocalAIAgent | None = None,
+        force_bypass: bool = False,
     ) -> dict:
         """Recálculo parcial: tasación MoE + dictamen buyers; preserva global_audit_trail."""
         agent = legacy_agent or self.legacy_agent
@@ -1348,8 +1349,8 @@ class ExpertCouncilOrchestrator:
         ai_connection_errors: list[str] = []
         pending_recalc = pending_actionable_requests(metadata, dictamen_text)
 
-        # Bypass inteligente: Si hay preguntas pero el usuario aportó evidencia, forzamos el paso.
-        if pending_recalc and not expert_directive:
+        # Bloqueo solo si no hay override manual y no hay evidencia
+        if pending_recalc and not expert_directive and not force_bypass:
             _council_log(
                 f"[RFI] Recálculo mercado bloqueado — {len(pending_recalc)} expert_request(s) pendientes sin respuesta"
             )
@@ -1363,8 +1364,9 @@ class ExpertCouncilOrchestrator:
                 "rfi_paused": True,
                 "orchestrator_halt": "RFI",
             }
-        elif pending_recalc and expert_directive:
-            _council_log("[RFI] Bypass de barrera: Evidencia experta detectada. Desbloqueando recálculo de mercado.")
+        elif pending_recalc and (expert_directive or force_bypass):
+            motivo = "Evidencia experta detectada" if expert_directive else "Override manual forzado"
+            _council_log(f"[RFI] Bypass de barrera: {motivo}. Desbloqueando recálculo de mercado.")
         if isinstance(forensic_raw, dict) and forensic_raw:
             try:
                 parsed_forensic = ForensicReport.model_validate(forensic_raw)

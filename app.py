@@ -2507,6 +2507,7 @@ def index_page():
                                 dictamen_text=dictamen_text,
                                 case_folder=scratch,
                                 legacy_agent=agent,
+                                force_bypass=True,
                             )
                             notify_ai_errors(result.get("ai_connection_errors"))
                             updated = result.get("dictamen_text") or ""
