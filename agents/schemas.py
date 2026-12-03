@@ -573,6 +573,34 @@ class ForensicReport(BaseModel):
         """Alias legible roadmap 2.1: datos físicos bloqueantes (= expert_requests activos)."""
         return list(self.expert_requests or [])
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def jewelry_details(self) -> JewelryForensicDetails | None:
+        if getattr(self.detalles_especificos, "dominio", None) == "joyeria":
+            return self.detalles_especificos.jewelry_details
+        return None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def detected_gemstones(self) -> list[DetectedGemstone]:
+        if getattr(self.detalles_especificos, "dominio", None) == "joyeria":
+            return self.detalles_especificos.detected_gemstones
+        return []
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def has_factory_serial(self) -> bool:
+        if getattr(self.detalles_especificos, "dominio", None) == "relojeria":
+            return self.detalles_especificos.has_factory_serial
+        return False
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def serial_decoding(self) -> SerialDecoding | None:
+        if getattr(self.detalles_especificos, "dominio", None) == "relojeria":
+            return self.detalles_especificos.serial_decoding
+        return None
+
     @field_validator("purity_or_grade", "estimated_weight_or_volume", mode="before")
     @classmethod
     def allow_optional_text_fields(cls, value: object) -> str | None:
