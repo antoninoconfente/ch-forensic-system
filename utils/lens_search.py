@@ -12,21 +12,24 @@ def get_visual_context(image_paths: list[str]) -> str:
 
     image_path = image_paths[0]
     try:
-        # Abrir y comprimir la imagen para evitar errores 400 Payload Too Large
+        # Abrir y comprimir la imagen de forma agresiva
         with Image.open(image_path) as img:
-            # Convertir a RGB si es necesario (ej. PNG con transparencia)
             if img.mode != 'RGB':
                 img = img.convert('RGB')
-            # Redimensionar manteniendo proporción (max 1024px)
-            img.thumbnail((1024, 1024))
+            # Reducir aún más el tamaño (512x512 es suficiente para Lens)
+            img.thumbnail((512, 512))
 
-            # Guardar en memoria como JPEG
             buffer = io.BytesIO()
-            img.save(buffer, format="JPEG", quality=85)
+            # Bajar la calidad a 70
+            img.save(buffer, format="JPEG", quality=70)
+
+            # Formato estricto para Serper: solo enviar data:image/jpeg;base64,...
             encoded_image = base64.b64encode(buffer.getvalue()).decode("utf-8")
 
         url = "https://google.serper.dev/lens"
-        payload = json.dumps({"image": f"data:image/jpeg;base64,{encoded_image}"})
+        payload = json.dumps({
+            "image": f"data:image/jpeg;base64,{encoded_image}"
+        })
         headers = {
             'X-API-KEY': api_key,
             'Content-Type': 'application/json'
@@ -50,6 +53,9 @@ def get_visual_context(image_paths: list[str]) -> str:
         )
         return context_block
 
+    except requests.exceptions.HTTPError as e:
+        print(f"[LENS FALLBACK] HTTP Error: {e.response.status_code} - {e.response.text}")
+        return ""
     except Exception as e:
         print(f"[LENS FALLBACK] Error en búsqueda visual: {e}")
         return ""
