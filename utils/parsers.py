@@ -623,11 +623,23 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
     meta = metadata or {}
     forensic = meta.get("forensic_report") if isinstance(meta.get("forensic_report"), dict) else {}
     answers = meta.get("question_answers") or {}
+
+    # 1. Recolectar de preguntas_resueltas (con casefold para que el match no falle)
     resolved_prompts = {
-        str(r.get("pregunta_original") or "").strip()
+        str(r.get("pregunta_original") or "").strip().casefold()
         for r in (forensic.get("preguntas_resueltas") or [])
         if isinstance(r, dict) and str(r.get("pregunta_original") or "").strip()
     }
+
+    # 2. Recolectar del Historial (expert_evidence)
+    expert_evidence = meta.get("expert_evidence") or []
+    if isinstance(expert_evidence, list):
+        for e in expert_evidence:
+            if isinstance(e, dict):
+                q = e.get("pregunta_original") or e.get("user_prompt") or e.get("question") or ""
+                if str(q).strip():
+                    resolved_prompts.add(str(q).strip().casefold())
+
     pending: list[dict] = []
 
     from agents.schemas import forensic_expert_requests_from_dict
@@ -666,7 +678,7 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
                 continue
         if not view:
             continue
-        if view["user_prompt"] in resolved_prompts:
+        if str(view["user_prompt"]).strip().casefold() in resolved_prompts:
             continue
         prompt_key = view["user_prompt"]
         if _answer_text_present(answers.get(prompt_key, "")):
