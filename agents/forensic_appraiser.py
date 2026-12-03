@@ -12,7 +12,6 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from PIL import Image
 from pydantic import ValidationError
 
 from agents.council_prompts import STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE
@@ -545,9 +544,10 @@ class UniversalForensicAgent:
         contents: list = []
         for path in image_paths:
             try:
-                contents.append(Image.open(path))
+                gemini_file = self.client.files.upload(file=path)
+                contents.append(gemini_file)
             except Exception as exc:
-                _forensic_log(f"[FORENSE] Imagen omitida {path}: {exc}")
+                _forensic_log(f"[FORENSE] Imagen omitida (File API) {path}: {exc}")
         contents.append(prompt)
 
         for attempt in range(3):

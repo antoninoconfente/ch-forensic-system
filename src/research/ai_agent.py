@@ -5,7 +5,6 @@ import shutil
 from datetime import datetime
 import re
 from pathlib import Path
-from PIL import Image
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -515,10 +514,12 @@ class LocalAIAgent:
             for img_p in usable_paths:
                 if img_p and os.path.exists(img_p):
                     try:
-                        pil_img = Image.open(img_p)
-                        contents.append(pil_img)
+                        gemini_file = self.client.files.upload(file=img_p)
+                        contents.append(gemini_file)
                     except Exception as e:
-                        self.library._log_audit(f"Error cargando imagen PIL en caso {case_id}: {e}")
+                        self.library._log_audit(
+                            f"Error subiendo imagen (File API) en caso {case_id}: {e}"
+                        )
 
         prompt_text = (
             f"Objeto analizado: {object_description}\n"
