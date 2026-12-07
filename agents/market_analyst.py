@@ -58,8 +58,14 @@ def _strip_json_fence(raw: str) -> str:
 
 def search_live_auction_records(query: str) -> str:
     """
-    Busca en internet precios reales, remates históricos y lotes activos de piezas de arte y coleccionismo.
-    Obligatorio usar para verificar precios en el mercado secundario (Sotheby's, Christie's, Catawiki, Chrono24, eBay).
+    Busca en internet precios reales, remates históricos y lotes activos.
+
+    REGLA CRÍTICA PARA LA QUERY:
+    Debes usar formato estricto de palabras clave de Google, NUNCA lenguaje natural ni preguntas.
+    Usa el nombre exacto de la pieza, la palabra "sold", "precio", y operadores de sitio.
+    EJEMPLO CORRECTO: "Montblanc 149 sold price site:ebay.com"
+    EJEMPLO CORRECTO: "Iittala Ultima Thule vaso precio remate site:catawiki.com"
+    EJEMPLO INCORRECTO: "¿A cuánto se vendió una pipa Captain Black?"
     """
     api_key = os.getenv("SERPER_API_KEY")
     if not api_key:
@@ -78,7 +84,7 @@ def search_live_auction_records(query: str) -> str:
             results.append(f"- {item.get('title')}: {item.get('snippet')} ({item.get('link')})")
 
         if not results:
-            return "No se encontraron precios ni lotes web para esta búsqueda."
+            return f"No se encontraron resultados en web para: {query}"
         return "Resultados web:\n" + "\n".join(results)
     except Exception as e:
         return f"Error de conexión en búsqueda web: {e}"
