@@ -16,6 +16,7 @@ load_dotenv()
 _auth_client = None
 SESSION_KEY = "auth_session"
 ROLE_LABELS = {
+    "master": "MASTER",
     "admin": "ADMIN",
     "analyst": "ANALISTA",
     "viewer": "CONSULTA",
@@ -82,7 +83,7 @@ def _attach_profile_to_session(payload: dict) -> dict:
 
 def get_current_role() -> str:
     if auth_bypass_local():
-        return "admin"
+        return "master"
     session = app.storage.user.get(SESSION_KEY) or {}
     role = (session.get("role") or "viewer").strip().lower()
     return role if role in ROLE_LABELS else "viewer"
@@ -92,12 +93,16 @@ def role_display_label(role: str | None = None) -> str:
     return ROLE_LABELS.get((role or get_current_role()).lower(), "CONSULTA")
 
 
+def is_master() -> bool:
+    return get_current_role() == "master"
+
+
 def can_investigate() -> bool:
-    return get_current_role() in {"admin", "analyst"}
+    return get_current_role() in {"master", "admin", "analyst"}
 
 
 def can_save_expedient() -> bool:
-    return get_current_role() in {"admin", "analyst"}
+    return get_current_role() in {"master", "admin", "analyst"}
 
 
 def is_admin_user() -> bool:
@@ -106,11 +111,11 @@ def is_admin_user() -> bool:
 
 
 def can_delete_in_archive() -> bool:
-    return get_current_role() == "admin"
+    return get_current_role() in {"master", "admin"}
 
 
 def can_manage_lots() -> bool:
-    return get_current_role() == "admin"
+    return get_current_role() in {"master", "admin"}
 
 
 def sign_in_with_email(email: str, password: str) -> dict:

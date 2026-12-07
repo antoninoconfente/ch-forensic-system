@@ -2,6 +2,7 @@
 
 import os
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -17,8 +18,10 @@ from database.models import (
     Client,
     DomainRubric,
     Evidence,
+    FinOpsMetric,
     GemologyData,
     Lot,
+    SystemAlert,
     UserProfile,
     VALID_USER_ROLES,
 )
@@ -121,13 +124,22 @@ def _session():
     return SessionLocal()
 
 
+def _email_is_master_privileged(email: str) -> bool:
+    mail = (email or "").strip().casefold()
+    if not mail:
+        return False
+    for env_name in ("MASTER_EMAIL", "ADMIN_EMAIL"):
+        privileged = (os.getenv(env_name) or "").strip().casefold()
+        if privileged and mail == privileged:
+            return True
+    return False
+
+
 def _resolve_default_role(email: str) -> str:
-    import os
     from sqlalchemy import func
 
-    admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().casefold()
-    if admin_email and (email or "").strip().casefold() == admin_email:
-        return "admin"
+    if _email_is_master_privileged(email):
+        return "master"
     with SessionLocal() as session:
         count = session.scalar(select(func.count()).select_from(UserProfile)) or 0
         if count == 0:
@@ -172,6 +184,10 @@ def get_or_create_user_profile(user_id: str, email: str) -> dict:
             profile.email = mail
             session.commit()
             session.refresh(profile)
+        if _email_is_master_privileged(mail) and profile.role == "admin":
+            profile.role = "master"
+            session.commit()
+            session.refresh(profile)
         session.expunge(profile)
         return _profile_to_dict(profile)
 
@@ -179,7 +195,7 @@ def get_or_create_user_profile(user_id: str, email: str) -> dict:
 def update_user_role(user_id: str, new_role: str) -> dict:
     role = (new_role or "").strip().lower()
     if role not in VALID_USER_ROLES:
-        raise ValueError(f"Rol inválido: {new_role}. Use admin, analyst o viewer.")
+        raise ValueError(f"Rol inválido: {new_role}. Use master, admin, analyst o viewer.")
     with SessionLocal() as session:
         profile = session.get(UserProfile, user_id)
         if profile is None:
@@ -1679,4 +1695,138 @@ def search_similar_cases(
             return results
     except Exception as exc:
         print(f"[RAG] search_similar_cases falló: {exc}", flush=True)
+        return []
+
+
+def _finops_metric_to_dict(row: FinOpsMetric) -> dict:
+    return {
+        "id": row.id,
+        "case_id": row.case_id,
+        "user_email": row.user_email,
+        "agent_name": row.agent_name,
+        "model_name": row.model_name,
+        "tokens_in": row.tokens_in,
+        "tokens_out": row.tokens_out,
+        "tool_calls_count": row.tool_calls_count,
+        "execution_time_ms": row.execution_time_ms,
+        "cost_usd": row.cost_usd,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+def _system_alert_to_dict(row: SystemAlert) -> dict:
+    return {
+        "id": row.id,
+        "case_id": row.case_id,
+        "user_email": row.user_email,
+        "alert_type": row.alert_type,
+        "severity": row.severity,
+        "message": row.message,
+        "metadata_json": row.metadata_json,
+        "status": row.status,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "resolved_at": row.resolved_at.isoformat() if row.resolved_at else None,
+    }
+
+
+def log_finops_metric(
+    agent_name: str,
+    tokens_in: int = 0,
+    tokens_out: int = 0,
+    tool_calls_count: int = 0,
+    execution_time_ms: int = 0,
+    case_id: str | None = None,
+    user_email: str | None = None,
+    model_name: str | None = None,
+    cost_usd: float | None = None,
+) -> None:
+    """Persiste telemetría FinOps sin bloquear el flujo del expediente."""
+    try:
+        tin = int(tokens_in or 0)
+        tout = int(tokens_out or 0)
+        if cost_usd is None:
+            cost_usd = (tin / 1_000_000) * 0.15 + (tout / 1_000_000) * 0.60
+        row = FinOpsMetric(
+            case_id=case_id,
+            user_email=user_email,
+            agent_name=agent_name,
+            model_name=model_name,
+            tokens_in=tin,
+            tokens_out=tout,
+            tool_calls_count=int(tool_calls_count or 0),
+            execution_time_ms=int(execution_time_ms or 0),
+            cost_usd=float(cost_usd),
+            created_at=datetime.now(timezone.utc),
+        )
+        with SessionLocal() as session:
+            session.add(row)
+            session.commit()
+    except Exception as exc:
+        print(f"[FINOPS] log_finops_metric omitido: {exc}", flush=True)
+
+
+def create_system_alert(
+    alert_type: str,
+    message: str,
+    case_id: str | None = None,
+    user_email: str | None = None,
+    severity: str = "medium",
+    metadata_json: dict | None = None,
+) -> None:
+    """Registra alerta sistémica en segundo plano (no bloqueante)."""
+    try:
+        row = SystemAlert(
+            case_id=case_id,
+            user_email=user_email,
+            alert_type=alert_type,
+            severity=severity or "medium",
+            message=message,
+            metadata_json=metadata_json,
+            status="OPEN",
+            created_at=datetime.now(timezone.utc),
+        )
+        with SessionLocal() as session:
+            session.add(row)
+            session.commit()
+    except Exception as exc:
+        print(f"[ALERTS] create_system_alert omitido: {exc}", flush=True)
+
+
+def list_system_alerts(status: str | None = None, limit: int = 100) -> list[dict]:
+    try:
+        with SessionLocal() as session:
+            stmt = select(SystemAlert).order_by(SystemAlert.created_at.desc()).limit(max(1, int(limit)))
+            if status:
+                stmt = stmt.where(SystemAlert.status == status)
+            rows = session.scalars(stmt).all()
+            return [_system_alert_to_dict(r) for r in rows]
+    except Exception as exc:
+        print(f"[ALERTS] list_system_alerts falló: {exc}", flush=True)
+        return []
+
+
+def resolve_system_alert(alert_id: int) -> bool:
+    try:
+        with SessionLocal() as session:
+            row = session.get(SystemAlert, int(alert_id))
+            if row is None:
+                return False
+            row.status = "RESOLVED"
+            row.resolved_at = datetime.now(timezone.utc)
+            session.commit()
+            return True
+    except Exception as exc:
+        print(f"[ALERTS] resolve_system_alert falló: {exc}", flush=True)
+        return False
+
+
+def list_finops_metrics(limit: int = 200) -> list[dict]:
+    try:
+        with SessionLocal() as session:
+            rows = session.scalars(
+                select(FinOpsMetric).order_by(FinOpsMetric.created_at.desc()).limit(max(1, int(limit)))
+            ).all()
+            return [_finops_metric_to_dict(r) for r in rows]
+    except Exception as exc:
+        print(f"[FINOPS] list_finops_metrics falló: {exc}", flush=True)
         return []

@@ -30,7 +30,11 @@ from agents.council_prompts import (
 )
 from agents.schemas import ForensicReport, MarketComparable, MarketValuationReport
 from utils.gemini_api import GeminiAPIError, api_metrics_line_from_response, append_api_metrics_lines
-from database.client import search_similar_cases
+from database.client import (
+    create_system_alert,
+    log_finops_metric,
+    search_similar_cases,
+)
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
@@ -46,6 +50,11 @@ def _resolve_gemini_api_key() -> str:
         if value:
             return value
     return ""
+
+
+def _web_market_context_empty(web_market_context: str | None) -> bool:
+    text = (web_market_context or "").strip()
+    return not text or text == "—"
 
 
 def _strip_json_fence(raw: str) -> str:
@@ -106,6 +115,10 @@ class MarketIntelligenceAgent:
             except Exception:
                 self.client = None
         self._api_metrics_buffer: list[str] = []
+        self._tool_calls_count = 0
+        self._tool_calls_with_results = 0
+        self._finops_tokens_in = 0
+        self._finops_tokens_out = 0
 
     def reset_api_metrics(self) -> None:
         self._api_metrics_buffer = []
@@ -125,6 +138,13 @@ class MarketIntelligenceAgent:
         prior_market_report: dict | None = None,
         expert_resolution_directive: str = "",
     ) -> MarketValuationReport | None:
+        t0 = time.perf_counter()
+        self._tool_calls_count = 0
+        self._tool_calls_with_results = 0
+        self._finops_tokens_in = 0
+        self._finops_tokens_out = 0
+        user_email = self._resolve_user_email()
+
         query = self._build_rag_query(forensic_report, object_description, context_notes)
         _market_log("[MERCADO] Consultando memoria vectorial de galería (pgvector)…")
         precedents = search_similar_cases(query, limit=3, exclude_case_id=case_id)
@@ -135,7 +155,15 @@ class MarketIntelligenceAgent:
 
         internal_seed = self._precedents_to_comparables(precedents)
         if self.client is None:
-            return self._fallback_report(internal_seed, web_market_context)
+            report = self._fallback_report(internal_seed, web_market_context)
+            self._finalize_telemetry(
+                t0,
+                case_id,
+                user_email,
+                precedents,
+                web_market_context,
+            )
+            return report
 
         self.reset_api_metrics()
         resolution_header = ""
@@ -189,9 +217,12 @@ class MarketIntelligenceAgent:
             f"{prior_anchor}"
         )
 
-        raw = self._generate_json(system, prompt)
+        search_tool = self._wrap_search_tool(case_id, user_email)
+        raw = self._generate_json(system, prompt, search_tool=search_tool)
         if not raw:
-            return self._fallback_report(internal_seed, web_market_context)
+            report = self._fallback_report(internal_seed, web_market_context)
+            self._finalize_telemetry(t0, case_id, user_email, precedents, web_market_context)
+            return report
         try:
             report = MarketValuationReport.model_validate(json.loads(_strip_json_fence(raw)))
             if not report.internal_precedents_used and internal_seed:
@@ -200,16 +231,110 @@ class MarketIntelligenceAgent:
                 trail = append_api_metrics_lines(report.global_audit_trail, list(self._api_metrics_buffer))
                 report = report.model_copy(update={"global_audit_trail": trail})
                 self._api_metrics_buffer = []
+            self._finalize_telemetry(t0, case_id, user_email, precedents, web_market_context)
             return report
         except ValidationError as exc:
             from utils.user_notify import notify_ai_error
 
             notify_ai_error(f"Validación MarketValuationReport: {exc}")
             _market_log(f"[MERCADO] Pydantic inválido: {exc}")
-            return self._fallback_report(internal_seed, web_market_context)
+            report = self._fallback_report(internal_seed, web_market_context)
+            self._finalize_telemetry(t0, case_id, user_email, precedents, web_market_context)
+            return report
         except json.JSONDecodeError as exc:
             _market_log(f"[MERCADO] JSON inválido: {exc}")
-            return self._fallback_report(internal_seed, web_market_context)
+            report = self._fallback_report(internal_seed, web_market_context)
+            self._finalize_telemetry(t0, case_id, user_email, precedents, web_market_context)
+            return report
+
+    def _resolve_user_email(self) -> str | None:
+        try:
+            from nicegui import app
+
+            session = app.storage.user.get("auth_session") or {}
+            return (session.get("email") or "").strip() or None
+        except Exception:
+            return None
+
+    def _wrap_search_tool(self, case_id: str, user_email: str | None):
+        def search_tool_bound(query: str) -> str:
+            self._tool_calls_count += 1
+            try:
+                result = search_live_auction_records(query)
+            except Exception as exc:
+                create_system_alert(
+                    alert_type="TOOL_CALL_ERROR",
+                    severity="high",
+                    message=f"Excepción en search_live_auction_records: {exc}",
+                    case_id=case_id,
+                    user_email=user_email,
+                    metadata_json={"query": query},
+                )
+                return f"Error de conexión en búsqueda web: {exc}"
+
+            if "SERPER_API_KEY no encontrada" in result or result.startswith("Error de conexión"):
+                create_system_alert(
+                    alert_type="TOOL_CALL_ERROR",
+                    severity="high",
+                    message=result[:1000],
+                    case_id=case_id,
+                    user_email=user_email,
+                    metadata_json={"query": query},
+                )
+            elif result.startswith("Resultados web:"):
+                self._tool_calls_with_results += 1
+            return result
+
+        search_tool_bound.__name__ = search_live_auction_records.__name__
+        search_tool_bound.__doc__ = search_live_auction_records.__doc__
+        return search_tool_bound
+
+    def _finalize_telemetry(
+        self,
+        t0: float,
+        case_id: str,
+        user_email: str | None,
+        precedents: list,
+        web_market_context: str,
+    ) -> None:
+        execution_time_ms = int((time.perf_counter() - t0) * 1000)
+        log_finops_metric(
+            agent_name="Tasador",
+            tokens_in=self._finops_tokens_in,
+            tokens_out=self._finops_tokens_out,
+            tool_calls_count=self._tool_calls_count,
+            execution_time_ms=execution_time_ms,
+            case_id=case_id,
+            user_email=user_email,
+            model_name=self.model_name,
+        )
+        if not precedents and self._tool_calls_with_results == 0 and (
+            self._tool_calls_count > 0 or _web_market_context_empty(web_market_context)
+        ):
+            create_system_alert(
+                alert_type="KNOWLEDGE_GAP",
+                severity="medium",
+                message=(
+                    "Tasador sin precedentes internos ni resultados web útiles en búsquedas en vivo."
+                ),
+                case_id=case_id,
+                user_email=user_email,
+                metadata_json={
+                    "tool_calls_count": self._tool_calls_count,
+                    "web_context_empty": _web_market_context_empty(web_market_context),
+                },
+            )
+
+    def _capture_usage_from_response(self, response) -> None:
+        meta = getattr(response, "usage_metadata", None)
+        if meta is None:
+            return
+        prompt_count = getattr(meta, "prompt_token_count", None)
+        candidates_count = getattr(meta, "candidates_token_count", None)
+        if prompt_count is not None:
+            self._finops_tokens_in = int(prompt_count)
+        if candidates_count is not None:
+            self._finops_tokens_out = int(candidates_count)
 
     def _build_rag_query(
         self,
@@ -274,7 +399,12 @@ class MarketIntelligenceAgent:
             pricing_rationale=(web_market_context or "Sin síntesis LLM; usar dictamen legado.")[:1500],
         )
 
-    def _generate_json(self, system_instruction: str, prompt: str) -> str | None:
+    def _generate_json(
+        self,
+        system_instruction: str,
+        prompt: str,
+        search_tool=search_live_auction_records,
+    ) -> str | None:
         for attempt in range(3):
             try:
                 # Usar la API de 'chats' permite que el SDK resuelva los Tool Calls automáticamente en bucle
@@ -283,12 +413,13 @@ class MarketIntelligenceAgent:
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         temperature=0.2,
-                        tools=[search_live_auction_records],
+                        tools=[search_tool],
                     )
                 )
 
                 _market_log("[MERCADO] Iniciando razonamiento de tasación (Tool Calling habilitado)...")
                 response = chat.send_message(prompt)
+                self._capture_usage_from_response(response)
 
                 metric_line = api_metrics_line_from_response(response)
                 if metric_line:
