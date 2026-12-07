@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -159,20 +159,25 @@ class Evidence(Base):
 class FinOpsMetric(Base):
     __tablename__ = "finops_metrics"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    case_id: Mapped[str | None] = mapped_column(String, index=True, nullable=True)
-    user_email: Mapped[str | None] = mapped_column(String, index=True, nullable=True)
-    agent_name: Mapped[str] = mapped_column(String, nullable=False)
-    model_name: Mapped[str | None] = mapped_column(String, nullable=True)
-    tokens_in: Mapped[int] = mapped_column(Integer, default=0)
-    tokens_out: Mapped[int] = mapped_column(Integer, default=0)
-    tool_calls_count: Mapped[int] = mapped_column(Integer, default=0)
-    execution_time_ms: Mapped[int] = mapped_column(Integer, default=0)
-    cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
-    )
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    case_id = Column(String, index=True, nullable=True)
+    user_email = Column(String, index=True, nullable=True)
+
+    agent_name = Column(String, nullable=False)
+
+    provider = Column(String, nullable=False, default="gemini")
+    operation_type = Column(String, nullable=False, default="llm_text")
+    model_name = Column(String, nullable=True)
+
+    tokens_in = Column(Integer, default=0)
+    tokens_out = Column(Integer, default=0)
+    credits_used = Column(Integer, default=0)
+    tool_calls_count = Column(Integer, default=0)
+
+    execution_time_ms = Column(Integer, default=0)
+    cost_usd = Column(Float, default=0.0)
+
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 class SystemAlert(Base):

@@ -1735,38 +1735,54 @@ def _system_alert_to_dict(row: SystemAlert) -> dict:
 
 def log_finops_metric(
     agent_name: str,
+    provider: str = "gemini",
+    operation_type: str = "llm_text",
     tokens_in: int = 0,
     tokens_out: int = 0,
+    credits_used: int = 0,
     tool_calls_count: int = 0,
     execution_time_ms: int = 0,
     case_id: str | None = None,
     user_email: str | None = None,
     model_name: str | None = None,
     cost_usd: float | None = None,
-) -> None:
-    """Persiste telemetría FinOps sin bloquear el flujo del expediente."""
+) -> int | None:
+    calculated_cost = cost_usd
+    if calculated_cost is None:
+        calculated_cost = 0.0
+        provider_norm = provider.strip().lower()
+
+        if provider_norm == "gemini":
+            calculated_cost = (tokens_in / 1_000_000) * 0.075 + (tokens_out / 1_000_000) * 0.30
+        elif provider_norm == "serper":
+            calculated_cost = credits_used * 0.001
+        elif provider_norm == "serpapi":
+            calculated_cost = credits_used * 0.010
+        elif provider_norm == "openai":
+            calculated_cost = (tokens_in / 1_000_000) * 0.020
+
     try:
-        tin = int(tokens_in or 0)
-        tout = int(tokens_out or 0)
-        if cost_usd is None:
-            cost_usd = (tin / 1_000_000) * 0.15 + (tout / 1_000_000) * 0.60
-        row = FinOpsMetric(
-            case_id=case_id,
-            user_email=user_email,
-            agent_name=agent_name,
-            model_name=model_name,
-            tokens_in=tin,
-            tokens_out=tout,
-            tool_calls_count=int(tool_calls_count or 0),
-            execution_time_ms=int(execution_time_ms or 0),
-            cost_usd=float(cost_usd),
-            created_at=datetime.now(timezone.utc),
-        )
         with SessionLocal() as session:
-            session.add(row)
+            metric = FinOpsMetric(
+                case_id=case_id,
+                user_email=user_email,
+                agent_name=agent_name,
+                provider=provider.strip().lower(),
+                operation_type=operation_type,
+                model_name=model_name,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                credits_used=credits_used,
+                tool_calls_count=tool_calls_count,
+                execution_time_ms=execution_time_ms,
+                cost_usd=round(calculated_cost, 6),
+            )
+            session.add(metric)
             session.commit()
-    except Exception as exc:
-        print(f"[FINOPS] log_finops_metric omitido: {exc}", flush=True)
+            return metric.id
+    except Exception as e:
+        print(f"[FINOPS_LEDGER] Error silencioso al registrar metrica: {e}")
+        return None
 
 
 def create_system_alert(
