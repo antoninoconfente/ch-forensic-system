@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from agents.forensic_appraiser import UniversalForensicAgent
 from agents.logistics_arbitrage import LogisticsArbitrageAgent
 from agents.market_analyst import MarketIntelligenceAgent
+from auth.supabase_auth import get_current_user_email
 from agents.schemas import (
     SERIAL_DECODING_FIELD_KEYS,
     ForensicReport,
@@ -1113,17 +1114,10 @@ class ExpertCouncilOrchestrator:
                 ai_connection_errors=ai_connection_errors,
             )
 
-        _council_log("[CONSEJO 2/3] Inteligencia de mercado · RAG galería + catálogos web")
-        try:
-            web_context, successful_queries = agent._execute_deep_research(
-                object_description,
-                enriched_notes,
-                forensic_report=parsed_forensic,
-            )
-        except Exception as exc:
-            _record_ai_failure(ai_connection_errors, "Búsqueda web comparables", exc)
-            web_context = "[Búsqueda web omitida por timeout o error de conexión.]"
-            successful_queries = []
+        _council_log("[CONSEJO 2/3] Inteligencia de mercado · RAG galería + Tool Calling Tasador")
+        _council_log("[2/4] Búsqueda web delegada al Tool Calling del Tasador (FinOps bypass)")
+        web_context = "—"
+        successful_queries: list[str] = []
 
         try:
             market_model = self.market_agent.analyze(
@@ -1134,6 +1128,7 @@ class ExpertCouncilOrchestrator:
                 case_id,
                 prior_market_report=prior_extras.get("market_valuation_report"),
                 expert_resolution_directive=expert_directive,
+                user_email=get_current_user_email(),
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)
@@ -1384,16 +1379,9 @@ class ExpertCouncilOrchestrator:
             except Exception:
                 parsed_forensic = None
 
-        try:
-            web_context, successful_queries = agent._execute_deep_research(
-                object_description,
-                context_notes,
-                forensic_report=parsed_forensic,
-            )
-        except Exception as exc:
-            _record_ai_failure(ai_connection_errors, "Búsqueda web comparables", exc)
-            web_context = "[Búsqueda web omitida por timeout o error de conexión.]"
-            successful_queries = []
+        _council_log("[2/4] Búsqueda web delegada al Tool Calling del Tasador (FinOps bypass)")
+        web_context = "—"
+        successful_queries: list[str] = []
 
         try:
             market_model = self.market_agent.analyze(
@@ -1404,6 +1392,7 @@ class ExpertCouncilOrchestrator:
                 case_id,
                 prior_market_report=prior_market if prior_market else None,
                 expert_resolution_directive=expert_directive,
+                user_email=get_current_user_email(),
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)

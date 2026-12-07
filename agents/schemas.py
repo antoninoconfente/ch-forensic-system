@@ -1064,6 +1064,28 @@ class MarketValuationReport(BaseModel):
     def coerce_valuation_fields(cls, value: object) -> float | str:
         return coerce_llm_valuation_amount(value)
 
+    @field_validator("confidence_score", mode="before")
+    @classmethod
+    def normalize_confidence_score(cls, value: object) -> int:
+        if value is None or value == "":
+            return 80
+        num: float | None = None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            num = float(value)
+        elif isinstance(value, str):
+            text = value.strip().replace("%", "").strip()
+            if not text:
+                return 80
+            try:
+                num = float(text.replace(",", "."))
+            except ValueError:
+                return 80
+        else:
+            return 80
+        if 0.0 <= num <= 1.0:
+            return max(0, min(100, int(round(num * 100))))
+        return max(0, min(100, int(round(num))))
+
     @field_validator("global_audit_trail", mode="before")
     @classmethod
     def coerce_market_audit_trail(cls, value):

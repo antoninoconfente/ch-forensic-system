@@ -146,36 +146,32 @@ class MarketIntelligenceAgent:
         self._finops_tokens_in = 0
         self._finops_tokens_out = 0
         resolved_email = (user_email or "").strip() or get_current_user_email()
+        precedents: list = []
+        internal_seed: list[MarketComparable] = []
 
-        query = self._build_rag_query(forensic_report, object_description, context_notes)
-        _market_log("[MERCADO] Consultando memoria vectorial de galería (pgvector)…")
-        precedents = search_similar_cases(query, limit=3, exclude_case_id=case_id)
-        if precedents:
-            _market_log(f"[MERCADO] {len(precedents)} precedente(s) interno(s) recuperado(s).")
-        else:
-            _market_log("[MERCADO] Sin precedentes internos (galería vacía o RAG no disponible).")
+        try:
+            query = self._build_rag_query(forensic_report, object_description, context_notes)
+            _market_log("[MERCADO] Consultando memoria vectorial de galería (pgvector)…")
+            precedents = search_similar_cases(query, limit=3, exclude_case_id=case_id)
+            if precedents:
+                _market_log(f"[MERCADO] {len(precedents)} precedente(s) interno(s) recuperado(s).")
+            else:
+                _market_log("[MERCADO] Sin precedentes internos (galería vacía o RAG no disponible).")
 
-        internal_seed = self._precedents_to_comparables(precedents)
-        if self.client is None:
-            report = self._fallback_report(internal_seed, web_market_context)
-            self._finalize_telemetry(
-                t0,
-                case_id,
-                resolved_email,
-                precedents,
-                web_market_context,
-            )
-            return report
+            internal_seed = self._precedents_to_comparables(precedents)
+            if self.client is None:
+                return self._fallback_report(internal_seed, web_market_context)
 
-        self.reset_api_metrics()
-        resolution_header = ""
-        if (expert_resolution_directive or "").strip():
-            resolution_header = f"{expert_resolution_directive.strip()}\n\n"
-        system = (
+            self.reset_api_metrics()
+            resolution_header = ""
+            if (expert_resolution_directive or "").strip():
+                resolution_header = f"{expert_resolution_directive.strip()}\n\n"
+            system = (
             f"{resolution_header}"
             "Eres el analista de mercado senior de Curiosities Hunter. Sintetiza valoración estructurada "
             "combinando precedentes internos reales (galería CH) y señales web externas. "
             "Devuelve SOLO JSON válido MarketValuationReport. "
+            "confidence_score debe ser un entero entre 0 y 100 (ej. 75), nunca una fracción 0.0–1.0 (nunca 0.75). "
             "HERRAMIENTA WEB EN VIVO: Dispones de la función `search_live_auction_records(query)`. "
             "Si el contexto mercado web está vacío ('—') o carece de precios rematados reales, DEBES invocar "
             "`search_live_auction_records` (máximo 2 o 3 consultas cortas de palabras clave estilo Google, "
@@ -193,39 +189,37 @@ class MarketIntelligenceAgent:
             f"{MARKET_QUOTED_GEM_ASSETS_FORMULA_DIRECTIVE}\n\n"
             f"{STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE}\n\n"
             f"{GLOBAL_AUDIT_TRAIL_JSON_HINT}"
-        )
-        precedents_prompt = self._precedents_for_prompt(precedents)
-        prior_anchor = ""
-        if isinstance(prior_market_report, dict) and prior_market_report:
-            prior_anchor = (
-                "\nBanda de valoración previa del expediente (mantener si comparables débiles):\n"
-                f"- Bajo: {prior_market_report.get('estimated_value_low', '—')}\n"
-                f"- Alto: {prior_market_report.get('estimated_value_high', '—')}\n"
-                f"- Techo adquisición: {prior_market_report.get('recommended_acquisition_ceiling', '—')}\n"
             )
-        notes_for_prompt = context_notes
-        if (expert_resolution_directive or "").strip():
-            notes_for_prompt = f"{expert_resolution_directive.strip()}\n\n{context_notes}"
-        prompt = (
-            f"Caso activo: {case_id}\n"
-            f"Descripción: {object_description}\n"
-            f"Notas: {notes_for_prompt}\n\n"
-            f"Forense:\n{(forensic_report.model_dump_json() if forensic_report else '{}')}\n\n"
-            f"Precedentes internos recuperados (usar solo para razonar; no citar IDs ni similitudes numéricas al usuario):\n"
-            f"{json.dumps(precedents_prompt, ensure_ascii=False, indent=2)}\n\n"
-            f"Contexto mercado web (ya filtrado; no cites buscadores ni traductores):\n"
-            f"{web_market_context or '—'}\n\n"
-            f"Comparables internos semilla:\n{json.dumps([c.model_dump() for c in internal_seed], ensure_ascii=False)}"
-            f"{prior_anchor}"
-        )
+            precedents_prompt = self._precedents_for_prompt(precedents)
+            prior_anchor = ""
+            if isinstance(prior_market_report, dict) and prior_market_report:
+                prior_anchor = (
+                    "\nBanda de valoración previa del expediente (mantener si comparables débiles):\n"
+                    f"- Bajo: {prior_market_report.get('estimated_value_low', '—')}\n"
+                    f"- Alto: {prior_market_report.get('estimated_value_high', '—')}\n"
+                    f"- Techo adquisición: {prior_market_report.get('recommended_acquisition_ceiling', '—')}\n"
+                )
+            notes_for_prompt = context_notes
+            if (expert_resolution_directive or "").strip():
+                notes_for_prompt = f"{expert_resolution_directive.strip()}\n\n{context_notes}"
+            prompt = (
+                f"Caso activo: {case_id}\n"
+                f"Descripción: {object_description}\n"
+                f"Notas: {notes_for_prompt}\n\n"
+                f"Forense:\n{(forensic_report.model_dump_json() if forensic_report else '{}')}\n\n"
+                f"Precedentes internos recuperados (usar solo para razonar; no citar IDs ni similitudes numéricas al usuario):\n"
+                f"{json.dumps(precedents_prompt, ensure_ascii=False, indent=2)}\n\n"
+                f"Contexto mercado web (ya filtrado; no cites buscadores ni traductores):\n"
+                f"{web_market_context or '—'}\n\n"
+                f"Comparables internos semilla:\n{json.dumps([c.model_dump() for c in internal_seed], ensure_ascii=False)}"
+                f"{prior_anchor}"
+            )
 
-        search_tool = self._wrap_search_tool(case_id, resolved_email)
-        raw = self._generate_json(system, prompt, search_tool=search_tool)
-        if not raw:
-            report = self._fallback_report(internal_seed, web_market_context)
-            self._finalize_telemetry(t0, case_id, resolved_email, precedents, web_market_context)
-            return report
-        try:
+            search_tool = self._wrap_search_tool(case_id, resolved_email)
+            raw = self._generate_json(system, prompt, search_tool=search_tool)
+            if not raw:
+                return self._fallback_report(internal_seed, web_market_context)
+
             report = MarketValuationReport.model_validate(json.loads(_strip_json_fence(raw)))
             if not report.internal_precedents_used and internal_seed:
                 report = report.model_copy(update={"internal_precedents_used": internal_seed})
@@ -233,21 +227,33 @@ class MarketIntelligenceAgent:
                 trail = append_api_metrics_lines(report.global_audit_trail, list(self._api_metrics_buffer))
                 report = report.model_copy(update={"global_audit_trail": trail})
                 self._api_metrics_buffer = []
-            self._finalize_telemetry(t0, case_id, resolved_email, precedents, web_market_context)
             return report
         except ValidationError as exc:
             from utils.user_notify import notify_ai_error
 
             notify_ai_error(f"Validación MarketValuationReport: {exc}")
             _market_log(f"[MERCADO] Pydantic inválido: {exc}")
-            report = self._fallback_report(internal_seed, web_market_context)
-            self._finalize_telemetry(t0, case_id, resolved_email, precedents, web_market_context)
-            return report
+            if self._finops_tokens_in or self._finops_tokens_out:
+                create_system_alert(
+                    alert_type="LOGICAL_CONFLICT",
+                    severity="medium",
+                    message=f"MarketValuationReport inválido tras inferencia: {exc}",
+                    case_id=case_id,
+                    user_email=resolved_email,
+                    metadata_json={"agent": "Tasador", "error": str(exc)[:2000]},
+                )
+            return self._fallback_report(internal_seed, web_market_context)
         except json.JSONDecodeError as exc:
             _market_log(f"[MERCADO] JSON inválido: {exc}")
-            report = self._fallback_report(internal_seed, web_market_context)
-            self._finalize_telemetry(t0, case_id, resolved_email, precedents, web_market_context)
-            return report
+            return self._fallback_report(internal_seed, web_market_context)
+        finally:
+            self._record_finops_metric(t0, case_id, resolved_email)
+            self._maybe_knowledge_gap_alert(
+                case_id,
+                resolved_email,
+                precedents,
+                web_market_context,
+            )
 
     def _wrap_search_tool(self, case_id: str, user_email: str | None):
         def search_tool_bound(query: str) -> str:
@@ -282,13 +288,11 @@ class MarketIntelligenceAgent:
         search_tool_bound.__doc__ = search_live_auction_records.__doc__
         return search_tool_bound
 
-    def _finalize_telemetry(
+    def _record_finops_metric(
         self,
         t0: float,
         case_id: str,
         user_email: str | None,
-        precedents: list,
-        web_market_context: str,
     ) -> None:
         execution_time_ms = int((time.perf_counter() - t0) * 1000)
         log_finops_metric(
@@ -301,6 +305,14 @@ class MarketIntelligenceAgent:
             user_email=user_email,
             model_name=self.model_name,
         )
+
+    def _maybe_knowledge_gap_alert(
+        self,
+        case_id: str,
+        user_email: str | None,
+        precedents: list,
+        web_market_context: str,
+    ) -> None:
         if not precedents and self._tool_calls_with_results == 0 and (
             self._tool_calls_count > 0 or _web_market_context_empty(web_market_context)
         ):
