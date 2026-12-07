@@ -160,12 +160,43 @@ def _profile_to_dict(profile: UserProfile) -> dict:
     }
 
 
+def _normalize_profile_email(email: str) -> str:
+    return (email or "").strip().casefold()
+
+
+def _count_master_profiles(session) -> int:
+    from sqlalchemy import func
+
+    return int(
+        session.scalar(
+            select(func.count()).select_from(UserProfile).where(UserProfile.role == "master")
+        )
+        or 0
+    )
+
+
+def _guard_last_master(
+    session,
+    profile: UserProfile,
+    *,
+    new_role: str | None = None,
+    deleting: bool = False,
+) -> None:
+    if profile.role != "master":
+        return
+    masters = _count_master_profiles(session)
+    if masters > 1:
+        return
+    if deleting or (new_role and new_role != "master"):
+        raise ValueError("No se puede eliminar o degradar la última cuenta master del sistema.")
+
+
 def get_or_create_user_profile(user_id: str, email: str) -> dict:
     """Perfil de acceso por rol. Primer usuario u ADMIN_EMAIL → admin; resto → analyst por defecto."""
     from datetime import datetime, timezone
 
     uid = (user_id or "").strip()
-    mail = (email or "").strip()
+    mail = _normalize_profile_email(email)
     if not uid or not mail:
         raise ValueError("user_id y email son obligatorios para el perfil.")
 
@@ -188,6 +219,10 @@ def get_or_create_user_profile(user_id: str, email: str) -> dict:
             profile.email = mail
             session.commit()
             session.refresh(profile)
+        elif profile.user_id != uid and str(profile.user_id).startswith("pending:"):
+            profile.user_id = uid
+            session.commit()
+            session.refresh(profile)
         if _email_is_master_privileged(mail) and profile.role == "admin":
             profile.role = "master"
             session.commit()
@@ -204,11 +239,59 @@ def update_user_role(user_id: str, new_role: str) -> dict:
         profile = session.get(UserProfile, user_id)
         if profile is None:
             raise ValueError("Perfil de usuario no encontrado.")
+        _guard_last_master(session, profile, new_role=role)
         profile.role = role
         session.commit()
         session.refresh(profile)
         session.expunge(profile)
         return _profile_to_dict(profile)
+
+
+def create_user_profile(email: str, role: str) -> dict:
+    """Alta o actualización idempotente de perfil por email (sin duplicar filas)."""
+    from datetime import datetime, timezone
+
+    mail = _normalize_profile_email(email)
+    if not mail:
+        raise ValueError("El email es obligatorio.")
+    role_norm = (role or "").strip().lower()
+    if role_norm not in VALID_USER_ROLES:
+        raise ValueError(f"Rol inválido: {role}. Use master, admin, analyst o viewer.")
+
+    with SessionLocal() as session:
+        profile = session.scalar(
+            select(UserProfile).where(UserProfile.email == mail)
+        )
+        if profile is None:
+            profile = UserProfile(
+                user_id=f"pending:{uuid.uuid4().hex}",
+                email=mail,
+                role=role_norm,
+                created_at=datetime.now(timezone.utc),
+            )
+            session.add(profile)
+        else:
+            profile.email = mail
+            profile.role = role_norm
+        session.commit()
+        session.refresh(profile)
+        session.expunge(profile)
+        return _profile_to_dict(profile)
+
+
+def delete_user_profile(user_id: str) -> bool:
+    """Elimina perfil; conserva finops_metrics y expedientes (user_email histórico sin FK)."""
+    uid = (user_id or "").strip()
+    if not uid:
+        raise ValueError("user_id obligatorio para borrar perfil.")
+    with SessionLocal() as session:
+        profile = session.get(UserProfile, uid)
+        if profile is None:
+            return False
+        _guard_last_master(session, profile, deleting=True)
+        session.delete(profile)
+        session.commit()
+        return True
 
 
 def _merge_unique_strings(existing: list | None, incoming: list | None) -> list:
@@ -1857,18 +1940,39 @@ def list_finops_metrics(limit: int = 200) -> list[dict]:
 
 def list_user_profiles(limit: int = 100) -> list[dict]:
     try:
+        from sqlalchemy import func
+
         with SessionLocal() as session:
-            rows = session.scalars(
-                select(UserProfile)
+            stmt = (
+                select(
+                    UserProfile.user_id,
+                    UserProfile.email,
+                    UserProfile.role,
+                    UserProfile.created_at,
+                    func.count(FinOpsMetric.id).label("finops_events"),
+                    func.coalesce(func.sum(FinOpsMetric.cost_usd), 0.0).label("finops_cost_usd"),
+                    func.count(func.distinct(FinOpsMetric.case_id)).label("finops_case_count"),
+                )
+                .outerjoin(FinOpsMetric, FinOpsMetric.user_email == UserProfile.email)
+                .group_by(
+                    UserProfile.user_id,
+                    UserProfile.email,
+                    UserProfile.role,
+                    UserProfile.created_at,
+                )
                 .order_by(UserProfile.created_at.desc())
                 .limit(max(1, int(limit)))
-            ).all()
+            )
+            rows = session.execute(stmt).all()
             return [
                 {
                     "user_id": row.user_id,
                     "email": row.email,
                     "role": row.role,
                     "created_at": row.created_at.isoformat() if row.created_at else None,
+                    "finops_events": int(row.finops_events or 0),
+                    "finops_cost_usd": float(row.finops_cost_usd or 0.0),
+                    "finops_case_count": int(row.finops_case_count or 0),
                 }
                 for row in rows
             ]
