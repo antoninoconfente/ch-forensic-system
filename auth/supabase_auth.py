@@ -89,6 +89,16 @@ def get_current_role() -> str:
     return role if role in ROLE_LABELS else "viewer"
 
 
+def get_current_user_email() -> str | None:
+    """Email de la sesión NiceGUI; None fuera de contexto de request/slot UI."""
+    try:
+        session = app.storage.user.get(SESSION_KEY) or {}
+        email = (session.get("email") or "").strip()
+        return email or None
+    except Exception:
+        return None
+
+
 def role_display_label(role: str | None = None) -> str:
     return ROLE_LABELS.get((role or get_current_role()).lower(), "CONSULTA")
 

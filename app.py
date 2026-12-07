@@ -25,6 +25,7 @@ from database.client import (
     delete_case as delete_cloud_case,
     get_case,
     get_signed_evidence_url,
+    init_db,
     list_cases,
     save_case,
     upload_evidence_to_storage,
@@ -2579,6 +2580,11 @@ def index_page():
 def health_check():
     """Endpoint público para balanceadores y HEALTHCHECK del contenedor."""
     return {"status": "ok", "service": "ch-curiosities-hunter"}
+
+
+@app.on_startup
+def _bootstrap_database_schema() -> None:
+    init_db()
 
 
 if __name__ in {"__main__", "__mp_main__"}:

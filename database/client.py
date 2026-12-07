@@ -65,59 +65,63 @@ _CONTENT_TYPES = {
 
 
 def init_db() -> None:
-    """Crea client y lot. En una base ya existente añade lot_id y pasa raw_json a JSONB."""
-    with engine.begin() as connection:
-        connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-    Base.metadata.create_all(engine)
-    with engine.begin() as connection:
-        connection.execute(text("ALTER TABLE cases ADD COLUMN IF NOT EXISTS lot_id VARCHAR"))
-        connection.execute(text(
-            """
-            DO $$
-            BEGIN
-                IF NOT EXISTS (
-                    SELECT 1 FROM pg_constraint WHERE conname = 'cases_lot_id_fkey'
-                ) THEN
-                    ALTER TABLE cases
-                    ADD CONSTRAINT cases_lot_id_fkey
-                    FOREIGN KEY (lot_id) REFERENCES lot(id) ON DELETE SET NULL;
-                END IF;
-            END $$;
-            """
-        ))
-        connection.execute(text(
-            """
-            ALTER TABLE gemology_data
-            ALTER COLUMN raw_json TYPE JSONB
-            USING raw_json::jsonb
-            """
-        ))
-        connection.execute(text(
-            "ALTER TABLE domain_rubrics ADD COLUMN IF NOT EXISTS parent_domain VARCHAR"
-        ))
-        connection.execute(text(
-            """
-            CREATE INDEX IF NOT EXISTS ix_domain_rubrics_parent_domain
-            ON domain_rubrics (parent_domain)
-            """
-        ))
-        connection.execute(text(
-            """
-            UPDATE domain_rubrics
-            SET parent_domain = UPPER(split_part(replace(taxonomy_key, '-', '_'), '_', 1))
-            WHERE parent_domain IS NULL OR parent_domain = ''
-            """
-        ))
-        try:
+    """Crea tablas SQLAlchemy (p. ej. finops_metrics, system_alerts) y migraciones idempotentes."""
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        Base.metadata.create_all(bind=engine)
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE cases ADD COLUMN IF NOT EXISTS lot_id VARCHAR"))
             connection.execute(text(
                 """
-                CREATE INDEX IF NOT EXISTS ix_case_embeddings_hnsw
-                ON case_embeddings
-                USING hnsw (embedding vector_cosine_ops)
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint WHERE conname = 'cases_lot_id_fkey'
+                    ) THEN
+                        ALTER TABLE cases
+                        ADD CONSTRAINT cases_lot_id_fkey
+                        FOREIGN KEY (lot_id) REFERENCES lot(id) ON DELETE SET NULL;
+                    END IF;
+                END $$;
                 """
             ))
-        except Exception:
-            pass
+            connection.execute(text(
+                """
+                ALTER TABLE gemology_data
+                ALTER COLUMN raw_json TYPE JSONB
+                USING raw_json::jsonb
+                """
+            ))
+            connection.execute(text(
+                "ALTER TABLE domain_rubrics ADD COLUMN IF NOT EXISTS parent_domain VARCHAR"
+            ))
+            connection.execute(text(
+                """
+                CREATE INDEX IF NOT EXISTS ix_domain_rubrics_parent_domain
+                ON domain_rubrics (parent_domain)
+                """
+            ))
+            connection.execute(text(
+                """
+                UPDATE domain_rubrics
+                SET parent_domain = UPPER(split_part(replace(taxonomy_key, '-', '_'), '_', 1))
+                WHERE parent_domain IS NULL OR parent_domain = ''
+                """
+            ))
+            try:
+                connection.execute(text(
+                    """
+                    CREATE INDEX IF NOT EXISTS ix_case_embeddings_hnsw
+                    ON case_embeddings
+                    USING hnsw (embedding vector_cosine_ops)
+                    """
+                ))
+            except Exception:
+                pass
+        print("[DB] init_db: tablas sincronizadas (create_all + migraciones idempotentes).", flush=True)
+    except Exception as exc:
+        print(f"[DB] init_db: error no bloqueante en arranque: {exc}", flush=True)
 
 
 def _session():

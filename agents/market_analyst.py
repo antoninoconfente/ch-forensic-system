@@ -30,6 +30,7 @@ from agents.council_prompts import (
 )
 from agents.schemas import ForensicReport, MarketComparable, MarketValuationReport
 from utils.gemini_api import GeminiAPIError, api_metrics_line_from_response, append_api_metrics_lines
+from auth.supabase_auth import get_current_user_email
 from database.client import (
     create_system_alert,
     log_finops_metric,
@@ -137,13 +138,14 @@ class MarketIntelligenceAgent:
         case_id: str,
         prior_market_report: dict | None = None,
         expert_resolution_directive: str = "",
+        user_email: str | None = None,
     ) -> MarketValuationReport | None:
         t0 = time.perf_counter()
         self._tool_calls_count = 0
         self._tool_calls_with_results = 0
         self._finops_tokens_in = 0
         self._finops_tokens_out = 0
-        user_email = self._resolve_user_email()
+        resolved_email = (user_email or "").strip() or get_current_user_email()
 
         query = self._build_rag_query(forensic_report, object_description, context_notes)
         _market_log("[MERCADO] Consultando memoria vectorial de galería (pgvector)…")
@@ -159,7 +161,7 @@ class MarketIntelligenceAgent:
             self._finalize_telemetry(
                 t0,
                 case_id,
-                user_email,
+                resolved_email,
                 precedents,
                 web_market_context,
             )
@@ -217,11 +219,11 @@ class MarketIntelligenceAgent:
             f"{prior_anchor}"
         )
 
-        search_tool = self._wrap_search_tool(case_id, user_email)
+        search_tool = self._wrap_search_tool(case_id, resolved_email)
         raw = self._generate_json(system, prompt, search_tool=search_tool)
         if not raw:
             report = self._fallback_report(internal_seed, web_market_context)
-            self._finalize_telemetry(t0, case_id, user_email, precedents, web_market_context)
+            self._finalize_telemetry(t0, case_id, resolved_email, precedents, web_market_context)
             return report
         try:
             report = MarketValuationReport.model_validate(json.loads(_strip_json_fence(raw)))
@@ -231,7 +233,7 @@ class MarketIntelligenceAgent:
                 trail = append_api_metrics_lines(report.global_audit_trail, list(self._api_metrics_buffer))
                 report = report.model_copy(update={"global_audit_trail": trail})
                 self._api_metrics_buffer = []
-            self._finalize_telemetry(t0, case_id, user_email, precedents, web_market_context)
+            self._finalize_telemetry(t0, case_id, resolved_email, precedents, web_market_context)
             return report
         except ValidationError as exc:
             from utils.user_notify import notify_ai_error
@@ -239,22 +241,13 @@ class MarketIntelligenceAgent:
             notify_ai_error(f"Validación MarketValuationReport: {exc}")
             _market_log(f"[MERCADO] Pydantic inválido: {exc}")
             report = self._fallback_report(internal_seed, web_market_context)
-            self._finalize_telemetry(t0, case_id, user_email, precedents, web_market_context)
+            self._finalize_telemetry(t0, case_id, resolved_email, precedents, web_market_context)
             return report
         except json.JSONDecodeError as exc:
             _market_log(f"[MERCADO] JSON inválido: {exc}")
             report = self._fallback_report(internal_seed, web_market_context)
-            self._finalize_telemetry(t0, case_id, user_email, precedents, web_market_context)
+            self._finalize_telemetry(t0, case_id, resolved_email, precedents, web_market_context)
             return report
-
-    def _resolve_user_email(self) -> str | None:
-        try:
-            from nicegui import app
-
-            session = app.storage.user.get("auth_session") or {}
-            return (session.get("email") or "").strip() or None
-        except Exception:
-            return None
 
     def _wrap_search_tool(self, case_id: str, user_email: str | None):
         def search_tool_bound(query: str) -> str:
