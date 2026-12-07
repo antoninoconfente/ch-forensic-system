@@ -79,10 +79,13 @@ from auth.supabase_auth import (
     can_manage_lots,
     can_save_expedient,
     get_current_role,
+    get_current_user_email,
     is_authenticated,
+    is_master,
     role_display_label,
     sign_out,
 )
+from ui.views.master_dashboard import build_master_dashboard_view
 from ui.theme import EDITORIAL_CSS, editorial_button, _web_img_src
 from ui.views.login import build_login_page
 from ui.blueprints import _infer_cad_defaults_from_dictamen
@@ -1396,6 +1399,17 @@ def login_page():
     build_login_page()
 
 
+@ui.page("/master-control")
+def master_control_page():
+    if not is_authenticated():
+        ui.navigate.to("/login")
+        return
+    if not is_master():
+        ui.navigate.to("/")
+        return
+    build_master_dashboard_view()
+
+
 @ui.page("/")
 def index_page():
     if not is_authenticated():
@@ -1452,6 +1466,13 @@ def index_page():
                 editorial_button(f"ARCHIVO ({all_count})", on_click=lambda: navigate("library"), small=True)
                 ui.html("<span class='text-[#141413]'>/</span>")
                 editorial_button("LOTES COMERCIALES", on_click=lambda: navigate("lots"), small=True)
+                if is_master():
+                    ui.html("<span class='text-[#141413]'>/</span>")
+                    editorial_button(
+                        "MASTER CONTROL",
+                        on_click=lambda: ui.navigate.to("/master-control"),
+                        small=True,
+                    )
                 ui.html("<span class='text-[#141413]'>/</span>")
 
                 def close_session():
@@ -1690,6 +1711,7 @@ def index_page():
                                     f"Silver: {spot_info.get('SILVER_EUR_PER_GRAM')}€/g]"
                                 )
 
+                                current_email = get_current_user_email()
                                 council_fn = partial(
                                     expert_council.run_investigation,
                                     obj_desc,
@@ -1698,6 +1720,7 @@ def index_page():
                                     case_id,
                                     agent,
                                     JEWELRY_RIGOR_INSTRUCTIONS,
+                                    prior_case_extras={"user_email": current_email},
                                 )
                                 investigation = await run.io_bound(council_fn)
                                 notify_ai_errors(investigation.get("ai_connection_errors"))
@@ -2499,6 +2522,7 @@ def index_page():
                                 allow_network=allow_net,
                             )
                             payload = dict(get_case_view_model(case_id) or case_metadata or {})
+                            payload["user_email"] = get_current_user_email()
                             result = await run.io_bound(
                                 expert_council.recalculate_market_and_buyers,
                                 case_id=case_id,

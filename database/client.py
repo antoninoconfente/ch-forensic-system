@@ -1834,3 +1834,25 @@ def list_finops_metrics(limit: int = 200) -> list[dict]:
     except Exception as exc:
         print(f"[FINOPS] list_finops_metrics falló: {exc}", flush=True)
         return []
+
+
+def list_user_profiles(limit: int = 100) -> list[dict]:
+    try:
+        with SessionLocal() as session:
+            rows = session.scalars(
+                select(UserProfile)
+                .order_by(UserProfile.created_at.desc())
+                .limit(max(1, int(limit)))
+            ).all()
+            return [
+                {
+                    "user_id": row.user_id,
+                    "email": row.email,
+                    "role": row.role,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                }
+                for row in rows
+            ]
+    except Exception as exc:
+        print(f"[DB] list_user_profiles falló: {exc}", flush=True)
+        return []

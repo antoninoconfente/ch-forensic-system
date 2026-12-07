@@ -953,6 +953,7 @@ class ExpertCouncilOrchestrator:
             }
 
         prior_extras = _merge_expedient_metadata(case_id, prior_case_extras)
+        pipeline_user_email = (prior_extras.get("user_email") or "").strip() or get_current_user_email()
         from utils.resolved_audit_trail import bootstrap_resolved_audit_trail
 
         resolved_audit_trail = bootstrap_resolved_audit_trail(prior_extras)
@@ -1128,7 +1129,7 @@ class ExpertCouncilOrchestrator:
                 case_id,
                 prior_market_report=prior_extras.get("market_valuation_report"),
                 expert_resolution_directive=expert_directive,
-                user_email=get_current_user_email(),
+                user_email=pipeline_user_email,
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)
@@ -1343,6 +1344,7 @@ class ExpertCouncilOrchestrator:
             }
 
         prior_market = metadata.get("market_valuation_report") or {}
+        pipeline_user_email = (metadata.get("user_email") or "").strip() or get_current_user_email()
         parsed_forensic: ForensicReport | None = None
         forensic_raw = metadata.get("forensic_report") or {}
         expert_entries = normalize_expert_evidence(metadata.get("expert_evidence"))
@@ -1392,7 +1394,7 @@ class ExpertCouncilOrchestrator:
                 case_id,
                 prior_market_report=prior_market if prior_market else None,
                 expert_resolution_directive=expert_directive,
-                user_email=get_current_user_email(),
+                user_email=pipeline_user_email,
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)

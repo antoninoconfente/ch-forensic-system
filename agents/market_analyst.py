@@ -45,6 +45,14 @@ def _market_log(step: str) -> None:
     print(f"[{stamp}] {step}", flush=True)
 
 
+def _is_gemini_transient_error(exc: Exception) -> bool:
+    message = str(exc or "").upper()
+    return "503" in message or "UNAVAILABLE" in message or "429" in message
+
+
+_GEMINI_RETRY_DELAYS_SEC = (2, 4)
+
+
 def _resolve_gemini_api_key() -> str:
     for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         value = (os.getenv(name) or "").strip()
@@ -145,7 +153,11 @@ class MarketIntelligenceAgent:
         self._tool_calls_with_results = 0
         self._finops_tokens_in = 0
         self._finops_tokens_out = 0
-        resolved_email = (user_email or "").strip() or get_current_user_email()
+        resolved_email = (user_email or "").strip() or None
+        if not resolved_email and isinstance(prior_market_report, dict):
+            resolved_email = (prior_market_report.get("user_email") or "").strip() or None
+        if not resolved_email:
+            resolved_email = get_current_user_email()
         precedents: list = []
         internal_seed: list[MarketComparable] = []
 
@@ -216,7 +228,13 @@ class MarketIntelligenceAgent:
             )
 
             search_tool = self._wrap_search_tool(case_id, resolved_email)
-            raw = self._generate_json(system, prompt, search_tool=search_tool)
+            raw = self._generate_json(
+                system,
+                prompt,
+                search_tool=search_tool,
+                case_id=case_id,
+                user_email=resolved_email,
+            )
             if not raw:
                 return self._fallback_report(internal_seed, web_market_context)
 
@@ -409,30 +427,45 @@ class MarketIntelligenceAgent:
         system_instruction: str,
         prompt: str,
         search_tool=search_live_auction_records,
+        case_id: str | None = None,
+        user_email: str | None = None,
     ) -> str | None:
+        last_exc: Exception | None = None
         for attempt in range(3):
             try:
-                # Usar la API de 'chats' permite que el SDK resuelva los Tool Calls automáticamente en bucle
+                # API chats: el SDK resuelve Tool Calls en bucle (equivalente operativo a generate_content + tools)
                 chat = self.client.chats.create(
                     model=self.model_name,
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         temperature=0.2,
                         tools=[search_tool],
-                    )
+                    ),
                 )
-
                 _market_log("[MERCADO] Iniciando razonamiento de tasación (Tool Calling habilitado)...")
                 response = chat.send_message(prompt)
                 self._capture_usage_from_response(response)
-
                 metric_line = api_metrics_line_from_response(response)
                 if metric_line:
                     self._api_metrics_buffer.append(metric_line)
                 return (response.text or "").strip()
             except Exception as exc:
+                last_exc = exc
                 _market_log(f"[MERCADO] Inferencia intento {attempt + 1}: {exc}")
-                if attempt >= 2:
-                    raise GeminiAPIError(str(exc)) from exc
-                time.sleep(2 * (attempt + 1))
+                transient = _is_gemini_transient_error(exc)
+                if transient and attempt < 2:
+                    time.sleep(_GEMINI_RETRY_DELAYS_SEC[attempt])
+                    continue
+                if transient:
+                    create_system_alert(
+                        alert_type="FINOPS_TIMEOUT",
+                        severity="high",
+                        message=f"Gemini no disponible tras 3 intentos (Tasador): {exc}",
+                        case_id=case_id,
+                        user_email=user_email,
+                        metadata_json={"agent": "Tasador", "model": self.model_name},
+                    )
+                raise GeminiAPIError(str(exc)) from exc
+        if last_exc is not None:
+            raise GeminiAPIError(str(last_exc)) from last_exc
         return None
