@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import requests
 import time
 from datetime import datetime
 from pathlib import Path
@@ -53,6 +54,34 @@ def _strip_json_fence(raw: str) -> str:
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
     return text.strip()
+
+
+def search_live_auction_records(query: str) -> str:
+    """
+    Busca en internet precios reales, remates históricos y lotes activos de piezas de arte y coleccionismo.
+    Obligatorio usar para verificar precios en el mercado secundario (Sotheby's, Christie's, Catawiki, Chrono24, eBay).
+    """
+    api_key = os.getenv("SERPER_API_KEY")
+    if not api_key:
+        return "Error: SERPER_API_KEY no configurada en el entorno."
+
+    _market_log(f"[TOOL CALL] Ejecutando búsqueda de mercado: '{query}'")
+    try:
+        url = "https://google.serper.dev/search"
+        payload = json.dumps({"q": query, "num": 5})
+        headers = {'X-API-KEY': api_key, 'Content-Type': 'application/json'}
+        response = requests.post(url, headers=headers, data=payload, timeout=10)
+        data = response.json()
+
+        results = []
+        for item in data.get("organic", [])[:5]:
+            results.append(f"- {item.get('title')}: {item.get('snippet')} ({item.get('link')})")
+
+        if not results:
+            return "No se encontraron precios ni lotes web para esta búsqueda."
+        return "Resultados web:\n" + "\n".join(results)
+    except Exception as e:
+        return f"Error de conexión en búsqueda web: {e}"
 
 
 class MarketIntelligenceAgent:
@@ -236,15 +265,20 @@ class MarketIntelligenceAgent:
     def _generate_json(self, system_instruction: str, prompt: str) -> str | None:
         for attempt in range(3):
             try:
-                response = self.client.models.generate_content(
+                # Usar la API de 'chats' permite que el SDK resuelva los Tool Calls automáticamente en bucle
+                chat = self.client.chats.create(
                     model=self.model_name,
-                    contents=[prompt],
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         temperature=0.2,
                         response_mime_type="application/json",
-                    ),
+                        tools=[search_live_auction_records]
+                    )
                 )
+
+                _market_log("[MERCADO] Iniciando razonamiento de tasación (Tool Calling habilitado)...")
+                response = chat.send_message(prompt)
+
                 metric_line = api_metrics_line_from_response(response)
                 if metric_line:
                     self._api_metrics_buffer.append(metric_line)
