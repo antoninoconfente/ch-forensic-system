@@ -67,11 +67,12 @@ def search_live_auction_records(query: str) -> str:
     EJEMPLO CORRECTO: "Iittala Ultima Thule vaso precio remate site:catawiki.com"
     EJEMPLO INCORRECTO: "¿A cuánto se vendió una pipa Captain Black?"
     """
+    _market_log(f"[TOOL CALL] Ejecutando búsqueda de mercado: '{query}'")
     api_key = os.getenv("SERPER_API_KEY")
     if not api_key:
-        return "Error: SERPER_API_KEY no configurada en el entorno."
+        _market_log("[TOOL CALL ERROR] SERPER_API_KEY no encontrada en variables de entorno.")
+        return "Error: SERPER_API_KEY no encontrada en variables de entorno."
 
-    _market_log(f"[TOOL CALL] Ejecutando búsqueda de mercado: '{query}'")
     try:
         url = "https://google.serper.dev/search"
         payload = json.dumps({"q": query, "num": 5})
@@ -85,6 +86,7 @@ def search_live_auction_records(query: str) -> str:
 
         if not results:
             return f"No se encontraron resultados en web para: {query}"
+        _market_log(f"[TOOL CALL OK] {len(results)} resultados recibidos de Serper.")
         return "Resultados web:\n" + "\n".join(results)
     except Exception as e:
         return f"Error de conexión en búsqueda web: {e}"
@@ -144,6 +146,10 @@ class MarketIntelligenceAgent:
             "Eres el analista de mercado senior de Curiosities Hunter. Sintetiza valoración estructurada "
             "combinando precedentes internos reales (galería CH) y señales web externas. "
             "Devuelve SOLO JSON válido MarketValuationReport. "
+            "HERRAMIENTA WEB EN VIVO: Dispones de la función `search_live_auction_records(query)`. "
+            "Si el contexto mercado web está vacío ('—') o carece de precios rematados reales, DEBES invocar "
+            "`search_live_auction_records` (máximo 2 o 3 consultas cortas de palabras clave estilo Google, "
+            "nunca preguntas largas) ANTES de redactar el JSON final. "
             "internal_precedents_used debe basarse en los precedentes internos suministrados (source='CH_GALLERY'). "
             "external_comparables en señales web/catálogo. Si no hay precedentes internos, deja la lista vacía sin error.\n\n"
             f"{MARKET_COMPARABLE_STRUCTURE_DIRECTIVE}\n\n"
@@ -277,8 +283,7 @@ class MarketIntelligenceAgent:
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         temperature=0.2,
-                        response_mime_type="application/json",
-                        tools=[search_live_auction_records]
+                        tools=[search_live_auction_records],
                     )
                 )
 
