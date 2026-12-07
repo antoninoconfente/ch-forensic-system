@@ -27,6 +27,7 @@ from database.client import (
 from ui.theme import EDITORIAL_CSS, editorial_button
 
 _USER_ROLE_OPTIONS = ["analyst", "viewer", "admin", "master"]
+_ROW_GRID = "w-full grid grid-cols-1 md:grid-cols-6 gap-3 items-center py-3 border-b border-[#B8B2A4]"
 
 
 def _fmt_dt(iso: str | None) -> str:
@@ -37,6 +38,12 @@ def _fmt_dt(iso: str | None) -> str:
         return dt.strftime("%Y-%m-%d %H:%M")
     except ValueError:
         return iso[:16] if iso else "—"
+
+
+def _fmt_finops_cost(value: float | str | None) -> str:
+    if isinstance(value, str) and value.strip():
+        return value
+    return f"{float(value or 0):.6f}"
 
 
 def _render_master_top_navigation(*, on_master_page: bool = True) -> None:
@@ -98,37 +105,12 @@ def build_master_dashboard_view() -> None:
                 ui.html(
                     "<h1 class='masthead-title m-0 text-3xl md:text-5xl'>Telemetría & Excepciones</h1>"
                 )
-            editorial_button("ACTUALIZAR", on_click=lambda: dashboard_body.refresh(), small=True)
 
-        ui.html("<span class='micro-coord mt-2'>GOBIERNO DE USUARIOS</span>")
-        with ui.row().classes("w-full gap-4 flex-wrap items-end border border-[#B8B2A4] p-4 bg-[#F3EFE6]"):
-            new_user_email = ui.input(label="Email", placeholder="curator@ch.archive").classes(
-                "min-w-[240px] border border-[#141413]"
-            )
-            new_user_role = ui.select(
-                _USER_ROLE_OPTIONS,
-                value="analyst",
-                label="Rol",
-            ).classes("min-w-[160px]")
-            create_status = ui.label("").classes("micro-coord text-[#625E57]")
+            def refresh_all() -> None:
+                dashboard_body.refresh()
+                user_governance.refresh()
 
-            async def create_user_handler() -> None:
-                try:
-                    profile = await run.io_bound(
-                        create_user_profile,
-                        new_user_email.value or "",
-                        new_user_role.value or "analyst",
-                    )
-                    create_status.text = f"Usuario listo: {profile.get('email')}"
-                    ui.notify("Usuario creado o actualizado correctamente", type="positive")
-                    new_user_email.value = ""
-                    dashboard_body.refresh()
-                except ValueError as exc:
-                    ui.notify(str(exc), type="negative")
-                except Exception as exc:
-                    ui.notify(f"No se pudo crear el usuario: {exc}", type="negative")
-
-            editorial_button("CREAR USUARIO", on_click=create_user_handler, small=True)
+            editorial_button("ACTUALIZAR", on_click=refresh_all, small=True)
 
         with ui.dialog() as delete_user_dialog, ui.card().classes(
             "bg-[#F3EFE6] border border-[#141413] rounded-none p-6 gap-4 min-w-[320px]"
@@ -141,9 +123,9 @@ def build_master_dashboard_view() -> None:
                 try:
                     ok = await run.io_bound(delete_user_profile, uid)
                     if ok:
-                        ui.notify("Usuario eliminado", type="positive")
+                        ui.notify("Usuario eliminado correctamente", type="positive")
                         delete_user_dialog.close()
-                        dashboard_body.refresh()
+                        user_governance.refresh()
                     else:
                         ui.notify("Usuario no encontrado", type="warning")
                 except ValueError as exc:
@@ -224,58 +206,108 @@ def build_master_dashboard_view() -> None:
                         "provider": (row.get("provider") or "—").upper(),
                         "agent_name": row.get("agent_name") or "—",
                         "operation_type": row.get("operation_type") or "—",
-                        "cost_usd": f"{float(row.get('cost_usd') or 0):.6f}",
+                        "cost_usd": _fmt_finops_cost(row.get("cost_usd")),
                     }
                 )
             ui.table(columns=finops_cols, rows=finops_rows, row_key="id").classes(
                 "w-full border border-[#B8B2A4] bg-[#F3EFE6]"
             )
 
-            ui.html("<span class='micro-coord mt-8'>USUARIOS REGISTRADOS</span>")
-            profiles = list_user_profiles(limit=200)
-            if not profiles:
-                ui.html("<p class='micro-coord text-[#625E57] m-0'>No hay perfiles en user_profiles.</p>")
-            for profile in profiles:
-                uid = profile.get("user_id") or ""
-                email = profile.get("email") or "—"
-                finops_cost = float(profile.get("finops_cost_usd") or 0.0)
-                case_hits = int(profile.get("finops_case_count") or 0)
-                with ui.card().classes(
-                    "w-full border border-[#B8B2A4] bg-[#F3EFE6] rounded-none shadow-none p-4 gap-3"
-                ):
-                    with ui.row().classes("w-full justify-between items-start flex-wrap gap-3"):
-                        with ui.column().classes("gap-1"):
-                            ui.html(f"<span class='editorial-serif text-xl'>{html.escape(email)}</span>")
-                            ui.html(
-                                f"<span class='micro-coord text-[#625E57]'>Alta: {_fmt_dt(profile.get('created_at'))}"
-                                f" · FinOps: ${finops_cost:.4f} · Expedientes (telemetría): {case_hits}</span>"
-                            )
-                        with ui.row().classes("gap-3 items-center flex-wrap"):
-                            role_select = ui.select(
-                                _USER_ROLE_OPTIONS,
-                                value=(profile.get("role") or "viewer").lower(),
-                                label="Rol",
-                            ).classes("min-w-[140px]")
+        with ui.column().classes(
+            "w-full gap-4 mt-8 border border-[#B8B2A4] bg-[#F3EFE6] p-5 md:p-6"
+        ):
+            ui.html("<span class='micro-coord'>GOBIERNO DE USUARIOS</span>")
 
-                            async def apply_role_change(
-                                event,
-                                user_id: str = uid,
-                                previous_role: str = (profile.get("role") or "viewer").lower(),
-                            ) -> None:
-                                new_role = (event.value or "").strip().lower()
-                                if not new_role or new_role == previous_role:
-                                    return
-                                try:
-                                    await run.io_bound(update_user_role, user_id, new_role)
-                                    ui.notify(f"Rol actualizado a {new_role.upper()}", type="positive")
-                                    dashboard_body.refresh()
-                                except ValueError as exc:
-                                    ui.notify(str(exc), type="negative")
-                                    dashboard_body.refresh()
-                                except Exception as exc:
-                                    ui.notify(f"Error al cambiar rol: {exc}", type="negative")
+            with ui.row().classes("w-full gap-4 flex-wrap items-end pb-4 border-b border-[#B8B2A4]"):
+                new_user_email = ui.input(label="Email", placeholder="curator@ch.archive").classes(
+                    "min-w-[240px] border border-[#141413]"
+                )
+                new_user_role = ui.select(
+                    _USER_ROLE_OPTIONS,
+                    value="analyst",
+                    label="Rol",
+                ).classes("min-w-[160px]")
 
-                            role_select.on("update:model-value", apply_role_change)
+                async def create_user_handler() -> None:
+                    try:
+                        profile = await run.io_bound(
+                            create_user_profile,
+                            new_user_email.value or "",
+                            new_user_role.value or "analyst",
+                        )
+                        ui.notify(
+                            f"Usuario guardado: {profile.get('email')}",
+                            type="positive",
+                        )
+                        new_user_email.value = ""
+                        user_governance.refresh()
+                    except ValueError as exc:
+                        ui.notify(str(exc), type="negative")
+                    except Exception as exc:
+                        ui.notify(f"No se pudo crear el usuario: {exc}", type="negative")
+
+                editorial_button("CREAR USUARIO", on_click=create_user_handler, small=True)
+
+            @ui.refreshable
+            def user_governance():
+                profiles = list_user_profiles(limit=200)
+                with ui.row().classes(f"{_ROW_GRID} border-b-2 border-[#141413] micro-coord"):
+                    ui.label("EMAIL")
+                    ui.label("ROL ACTUAL")
+                    ui.label("ALTA")
+                    ui.label("GASTO ACUM. ($)")
+                    ui.label("CAMBIAR ROL")
+                    ui.label("ACCIÓN")
+
+                if not profiles:
+                    ui.html(
+                        "<p class='micro-coord text-[#625E57] m-0 py-4'>"
+                        "No hay perfiles en user_profiles.</p>"
+                    )
+                    return
+
+                for profile in profiles:
+                    uid = profile.get("user_id") or ""
+                    email = profile.get("email") or "—"
+                    current_role = (profile.get("role") or "viewer").lower()
+                    cost_display = profile.get("finops_cost_usd_formatted") or _fmt_finops_cost(
+                        profile.get("finops_cost_usd")
+                    )
+
+                    with ui.row().classes(_ROW_GRID):
+                        ui.label(email).classes("text-sm break-all")
+                        ui.label(current_role.upper()).classes("micro-coord")
+                        ui.label(_fmt_dt(profile.get("created_at"))).classes("micro-coord")
+                        ui.label(cost_display).classes("micro-coord font-mono")
+                        role_select = ui.select(
+                            _USER_ROLE_OPTIONS,
+                            value=current_role,
+                            label="Rol",
+                        ).props("dense outlined").classes("min-w-[120px]")
+
+                        async def save_role(
+                            user_id: str = uid,
+                            role_widget=role_select,
+                            prev_role: str = current_role,
+                        ) -> None:
+                            new_role = (role_widget.value or "").strip().lower()
+                            if not new_role:
+                                ui.notify("Seleccione un rol", type="warning")
+                                return
+                            if new_role == prev_role:
+                                ui.notify("El rol ya está aplicado", type="info")
+                                return
+                            try:
+                                await run.io_bound(update_user_role, user_id, new_role)
+                                ui.notify(f"Rol guardado: {new_role.upper()}", type="positive")
+                                user_governance.refresh()
+                            except ValueError as exc:
+                                ui.notify(str(exc), type="negative")
+                            except Exception as exc:
+                                ui.notify(f"Error al guardar rol: {exc}", type="negative")
+
+                        with ui.row().classes("gap-2 flex-wrap"):
+                            editorial_button("GUARDAR ROL", on_click=save_role, small=True)
 
                             def open_delete_dialog(
                                 user_id: str = uid,
@@ -285,10 +317,12 @@ def build_master_dashboard_view() -> None:
                                 pending_delete_user["email"] = user_email
                                 delete_user_prompt.text = (
                                     f"¿Eliminar el perfil de {user_email}? "
-                                    "Los registros FinOps históricos se conservan."
+                                    "Los registros FinOps y expedientes históricos no se borran."
                                 )
                                 delete_user_dialog.open()
 
                             editorial_button("BORRAR", on_click=open_delete_dialog, small=True)
+
+            user_governance()
 
         dashboard_body()

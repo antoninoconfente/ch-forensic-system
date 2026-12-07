@@ -164,6 +164,10 @@ def _normalize_profile_email(email: str) -> str:
     return (email or "").strip().casefold()
 
 
+def _format_finops_cost_usd(amount: float | None) -> str:
+    return f"{float(amount or 0.0):.6f}"
+
+
 def _count_master_profiles(session) -> int:
     from sqlalchemy import func
 
@@ -219,7 +223,7 @@ def get_or_create_user_profile(user_id: str, email: str) -> dict:
             profile.email = mail
             session.commit()
             session.refresh(profile)
-        elif profile.user_id != uid and str(profile.user_id).startswith("pending:"):
+        if profile.user_id != uid and str(profile.user_id).startswith("pending:"):
             profile.user_id = uid
             session.commit()
             session.refresh(profile)
@@ -1953,7 +1957,11 @@ def list_user_profiles(limit: int = 100) -> list[dict]:
                     func.coalesce(func.sum(FinOpsMetric.cost_usd), 0.0).label("finops_cost_usd"),
                     func.count(func.distinct(FinOpsMetric.case_id)).label("finops_case_count"),
                 )
-                .outerjoin(FinOpsMetric, FinOpsMetric.user_email == UserProfile.email)
+                .outerjoin(
+                    FinOpsMetric,
+                    func.lower(func.trim(func.coalesce(FinOpsMetric.user_email, "")))
+                    == UserProfile.email,
+                )
                 .group_by(
                     UserProfile.user_id,
                     UserProfile.email,
@@ -1964,18 +1972,22 @@ def list_user_profiles(limit: int = 100) -> list[dict]:
                 .limit(max(1, int(limit)))
             )
             rows = session.execute(stmt).all()
-            return [
-                {
-                    "user_id": row.user_id,
-                    "email": row.email,
-                    "role": row.role,
-                    "created_at": row.created_at.isoformat() if row.created_at else None,
-                    "finops_events": int(row.finops_events or 0),
-                    "finops_cost_usd": float(row.finops_cost_usd or 0.0),
-                    "finops_case_count": int(row.finops_case_count or 0),
-                }
-                for row in rows
-            ]
+            payload: list[dict] = []
+            for row in rows:
+                cost = float(row.finops_cost_usd or 0.0)
+                payload.append(
+                    {
+                        "user_id": row.user_id,
+                        "email": row.email,
+                        "role": row.role,
+                        "created_at": row.created_at.isoformat() if row.created_at else None,
+                        "finops_events": int(row.finops_events or 0),
+                        "finops_cost_usd": cost,
+                        "finops_cost_usd_formatted": _format_finops_cost_usd(cost),
+                        "finops_case_count": int(row.finops_case_count or 0),
+                    }
+                )
+            return payload
     except Exception as exc:
         print(f"[DB] list_user_profiles falló: {exc}", flush=True)
         return []
