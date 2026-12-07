@@ -909,8 +909,12 @@ class ExpertCouncilOrchestrator:
         supplemental_instructions: str = "",
         prior_forensic_report: dict | None = None,
         prior_case_extras: dict | None = None,
+        user_email: str | None = None,
     ) -> dict:
         print("[TEST RAG] Orquestador iniciado", flush=True)
+        merged_extras = dict(prior_case_extras or {})
+        if (user_email or "").strip():
+            merged_extras["user_email"] = (user_email or "").strip()
         try:
             return self._run_investigation_pipeline(
                 object_description=object_description,
@@ -920,7 +924,8 @@ class ExpertCouncilOrchestrator:
                 legacy_agent=legacy_agent,
                 supplemental_instructions=supplemental_instructions,
                 prior_forensic_report=prior_forensic_report,
-                prior_case_extras=prior_case_extras,
+                prior_case_extras=merged_extras,
+                user_email=(user_email or merged_extras.get("user_email") or "").strip() or None,
             )
         except Exception as exc:
             prior_extras = _merge_expedient_metadata(case_id, prior_case_extras)
@@ -941,6 +946,7 @@ class ExpertCouncilOrchestrator:
         supplemental_instructions: str = "",
         prior_forensic_report: dict | None = None,
         prior_case_extras: dict | None = None,
+        user_email: str | None = None,
     ) -> dict:
         agent = legacy_agent or self.legacy_agent
         if agent is None:
@@ -953,6 +959,8 @@ class ExpertCouncilOrchestrator:
             }
 
         prior_extras = _merge_expedient_metadata(case_id, prior_case_extras)
+        if (user_email or "").strip():
+            prior_extras["user_email"] = (user_email or "").strip()
         pipeline_user_email = (prior_extras.get("user_email") or "").strip() or get_current_user_email()
         from utils.resolved_audit_trail import bootstrap_resolved_audit_trail
 
@@ -1038,7 +1046,11 @@ class ExpertCouncilOrchestrator:
         _council_log("[CONSEJO 1/3] Agente forense universal · protocolo y peritaje multimodal")
 
         # 1.5 [NUEVO] Inyección de Inteligencia Visual
-        lens_context = get_visual_context(paths)
+        lens_context = get_visual_context(
+            paths,
+            case_id=case_id,
+            user_email=pipeline_user_email,
+        )
         if lens_context:
             context_notes = f"{lens_context}\n\n{context_notes}"
             _council_log("[VISIÓN] Búsqueda inversa completada e inyectada al Forense.")
@@ -1050,6 +1062,7 @@ class ExpertCouncilOrchestrator:
                 paths,
                 case_id=case_id,
                 expert_resolution_directive=expert_directive,
+                user_email=pipeline_user_email,
             )
         except Exception as exc:
             _record_ai_failure(ai_connection_errors, "Agente forense", exc)
@@ -1334,6 +1347,7 @@ class ExpertCouncilOrchestrator:
         case_folder: str,
         legacy_agent: LocalAIAgent | None = None,
         force_bypass: bool = False,
+        user_email: str | None = None,
     ) -> dict:
         """Recálculo parcial: tasación MoE + dictamen buyers; preserva global_audit_trail."""
         agent = legacy_agent or self.legacy_agent
@@ -1343,6 +1357,9 @@ class ExpertCouncilOrchestrator:
                 "market_valuation_report": metadata.get("market_valuation_report"),
             }
 
+        metadata = dict(metadata or {})
+        if (user_email or "").strip():
+            metadata["user_email"] = (user_email or "").strip()
         prior_market = metadata.get("market_valuation_report") or {}
         pipeline_user_email = (metadata.get("user_email") or "").strip() or get_current_user_email()
         parsed_forensic: ForensicReport | None = None

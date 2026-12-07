@@ -52,11 +52,13 @@ from agents.schemas import (
     normalize_snake_key,
 )
 from utils.gemini_api import GeminiAPIError, api_metrics_line_from_response, append_api_metrics_lines
+from auth.supabase_auth import get_current_user_email
 from database.client import (
     _merge_unique_strings,
     get_domain_rubric,
     list_existing_rubrics_summary,
     list_rubrics_by_parent_domain,
+    log_finops_metric,
     upsert_domain_rubric,
 )
 
@@ -141,6 +143,8 @@ class UniversalForensicAgent:
             except Exception:
                 self.client = None
         self._api_metrics_buffer: list[str] = []
+        self._finops_tokens_in = 0
+        self._finops_tokens_out = 0
 
     def reset_api_metrics(self) -> None:
         self._api_metrics_buffer = []
@@ -157,63 +161,82 @@ class UniversalForensicAgent:
         image_paths: list | None = None,
         case_id: str = "DEFAULT",
         expert_resolution_directive: str = "",
+        user_email: str | None = None,
     ) -> ForensicReport | None:
         if not self.client:
             _forensic_log("[FORENSE] Sin cliente Gemini; se omite peritaje estructurado.")
             return None
 
+        resolved_email = (user_email or "").strip() or get_current_user_email()
         self.reset_api_metrics()
-        notes = context_notes
-        if (expert_resolution_directive or "").strip():
-            notes = f"{expert_resolution_directive.strip()}\n\n{notes}"
-        usable = [p for p in (image_paths or []) if p and os.path.exists(p)]
-        _forensic_log("[FORENSE A] Identificando taxonomía disciplinar de la pieza…")
-        taxonomy = self._identify_taxonomy(object_description, notes, usable, case_id)
-        if taxonomy is None:
-            _forensic_log("[FORENSE A] No se pudo inferir taxonomía; abortando peritaje estructurado.")
-            return None
-
-        reuse_tag = "reutilizada" if taxonomy.reuses_existing_key else "nueva/especializada"
-        _forensic_log(
-            f"[FORENSE A] Taxonomía ({reuse_tag}): {taxonomy.taxonomy_key} "
-            f"· familia {taxonomy.parent_domain} · {taxonomy.display_name}"
-        )
-        rubric = self._load_or_synthesize_rubric(taxonomy, object_description, notes, usable)
-
-        _forensic_log("[FORENSE B] Peritaje multimodal con protocolo vigente…")
+        self._finops_tokens_in = 0
+        self._finops_tokens_out = 0
         t0 = time.perf_counter()
-        report = self._run_forensic_analysis(
-            taxonomy.taxonomy_key,
-            taxonomy.display_name,
-            taxonomy.category_name,
-            object_description,
-            notes,
-            rubric,
-            usable,
-            case_id,
-            expert_resolution_directive=expert_resolution_directive,
-        )
-        _forensic_log(f"[FORENSE B] Peritaje listo ({time.perf_counter() - t0:.1f}s)")
+        report: ForensicReport | None = None
+        try:
+            notes = context_notes
+            if (expert_resolution_directive or "").strip():
+                notes = f"{expert_resolution_directive.strip()}\n\n{notes}"
+            usable = [p for p in (image_paths or []) if p and os.path.exists(p)]
+            _forensic_log("[FORENSE A] Identificando taxonomía disciplinar de la pieza…")
+            taxonomy = self._identify_taxonomy(object_description, notes, usable, case_id)
+            if taxonomy is None:
+                _forensic_log("[FORENSE A] No se pudo inferir taxonomía; abortando peritaje estructurado.")
+                return None
 
-        if report and report.new_protocol_insights:
+            reuse_tag = "reutilizada" if taxonomy.reuses_existing_key else "nueva/especializada"
             _forensic_log(
-                f"[FORENSE B] Fusionando {len(report.new_protocol_insights)} insight(s) en biblioteca…"
+                f"[FORENSE A] Taxonomía ({reuse_tag}): {taxonomy.taxonomy_key} "
+                f"· familia {taxonomy.parent_domain} · {taxonomy.display_name}"
             )
-            upsert_domain_rubric(
-                {
-                    "taxonomy_key": report.taxonomy_key,
-                    "parent_domain": taxonomy.parent_domain,
-                    "display_name": taxonomy.display_name,
-                    "inspection_checklist": report.new_protocol_insights,
-                    "authenticity_red_flags": report.anomalies_detected,
-                    "cad_measurement_guide": rubric.get("cad_measurement_guide") or "",
-                }
+            rubric = self._load_or_synthesize_rubric(taxonomy, object_description, notes, usable)
+
+            _forensic_log("[FORENSE B] Peritaje multimodal con protocolo vigente…")
+            report = self._run_forensic_analysis(
+                taxonomy.taxonomy_key,
+                taxonomy.display_name,
+                taxonomy.category_name,
+                object_description,
+                notes,
+                rubric,
+                usable,
+                case_id,
+                expert_resolution_directive=expert_resolution_directive,
             )
-        if report is not None and self._api_metrics_buffer:
-            trail = append_api_metrics_lines(report.global_audit_trail, list(self._api_metrics_buffer))
-            report = report.model_copy(update={"global_audit_trail": trail})
-            self._api_metrics_buffer = []
-        return report
+            _forensic_log(f"[FORENSE B] Peritaje listo ({time.perf_counter() - t0:.1f}s)")
+
+            if report and report.new_protocol_insights:
+                _forensic_log(
+                    f"[FORENSE B] Fusionando {len(report.new_protocol_insights)} insight(s) en biblioteca…"
+                )
+                upsert_domain_rubric(
+                    {
+                        "taxonomy_key": report.taxonomy_key,
+                        "parent_domain": taxonomy.parent_domain,
+                        "display_name": taxonomy.display_name,
+                        "inspection_checklist": report.new_protocol_insights,
+                        "authenticity_red_flags": report.anomalies_detected,
+                        "cad_measurement_guide": rubric.get("cad_measurement_guide") or "",
+                    }
+                )
+            if report is not None and self._api_metrics_buffer:
+                trail = append_api_metrics_lines(report.global_audit_trail, list(self._api_metrics_buffer))
+                report = report.model_copy(update={"global_audit_trail": trail})
+                self._api_metrics_buffer = []
+            return report
+        finally:
+            execution_time_ms = int((time.perf_counter() - t0) * 1000)
+            log_finops_metric(
+                agent_name="Forense",
+                provider="gemini",
+                operation_type="llm_multimodal",
+                tokens_in=self._finops_tokens_in,
+                tokens_out=self._finops_tokens_out,
+                execution_time_ms=execution_time_ms,
+                case_id=case_id,
+                user_email=resolved_email,
+                model_name=self.model_name,
+            )
 
     def _load_or_synthesize_rubric(
         self,
@@ -540,6 +563,17 @@ class UniversalForensicAgent:
                 return None
         return None
 
+    def _accumulate_usage_from_response(self, response) -> None:
+        meta = getattr(response, "usage_metadata", None)
+        if meta is None:
+            return
+        prompt_count = getattr(meta, "prompt_token_count", None)
+        candidates_count = getattr(meta, "candidates_token_count", None)
+        if prompt_count is not None:
+            self._finops_tokens_in += int(prompt_count)
+        if candidates_count is not None:
+            self._finops_tokens_out += int(candidates_count)
+
     def _generate_json(self, system_instruction: str, prompt: str, image_paths: list) -> str | None:
         contents: list = []
         for path in image_paths:
@@ -564,6 +598,7 @@ class UniversalForensicAgent:
                 metric_line = api_metrics_line_from_response(response)
                 if metric_line:
                     self._api_metrics_buffer.append(metric_line)
+                self._accumulate_usage_from_response(response)
                 return (response.text or "").strip()
             except Exception as exc:
                 _forensic_log(f"[FORENSE] Inferencia JSON intento {attempt + 1}: {exc}")

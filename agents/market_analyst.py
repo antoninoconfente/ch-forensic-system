@@ -128,6 +128,7 @@ class MarketIntelligenceAgent:
         self._tool_calls_with_results = 0
         self._finops_tokens_in = 0
         self._finops_tokens_out = 0
+        self._executed_queries: list[str] = []
 
     def reset_api_metrics(self) -> None:
         self._api_metrics_buffer = []
@@ -153,6 +154,7 @@ class MarketIntelligenceAgent:
         self._tool_calls_with_results = 0
         self._finops_tokens_in = 0
         self._finops_tokens_out = 0
+        self._executed_queries = []
         resolved_email = (user_email or "").strip() or None
         if not resolved_email and isinstance(prior_market_report, dict):
             resolved_email = (prior_market_report.get("user_email") or "").strip() or None
@@ -251,18 +253,25 @@ class MarketIntelligenceAgent:
 
             notify_ai_error(f"Validación MarketValuationReport: {exc}")
             _market_log(f"[MERCADO] Pydantic inválido: {exc}")
-            if self._finops_tokens_in or self._finops_tokens_out:
-                create_system_alert(
-                    alert_type="LOGICAL_CONFLICT",
-                    severity="medium",
-                    message=f"MarketValuationReport inválido tras inferencia: {exc}",
-                    case_id=case_id,
-                    user_email=resolved_email,
-                    metadata_json={"agent": "Tasador", "error": str(exc)[:2000]},
-                )
+            create_system_alert(
+                alert_type="LOGICAL_CONFLICT",
+                severity="medium",
+                message=f"MarketValuationReport inválido tras inferencia: {exc}",
+                case_id=case_id,
+                user_email=resolved_email,
+                metadata_json={"error_trace": str(exc)},
+            )
             return self._fallback_report(internal_seed, web_market_context)
         except json.JSONDecodeError as exc:
             _market_log(f"[MERCADO] JSON inválido: {exc}")
+            create_system_alert(
+                alert_type="LOGICAL_CONFLICT",
+                severity="medium",
+                message=f"JSON inválido en tasación: {exc}",
+                case_id=case_id,
+                user_email=resolved_email,
+                metadata_json={"error_trace": str(exc)},
+            )
             return self._fallback_report(internal_seed, web_market_context)
         finally:
             self._record_finops_metric(t0, case_id, resolved_email)
@@ -276,6 +285,9 @@ class MarketIntelligenceAgent:
     def _wrap_search_tool(self, case_id: str, user_email: str | None):
         def search_tool_bound(query: str) -> str:
             self._tool_calls_count += 1
+            q = (query or "").strip()
+            if q:
+                self._executed_queries.append(q)
             try:
                 result = search_live_auction_records(query)
             except Exception as exc:
@@ -315,6 +327,8 @@ class MarketIntelligenceAgent:
         execution_time_ms = int((time.perf_counter() - t0) * 1000)
         log_finops_metric(
             agent_name="Tasador",
+            provider="gemini",
+            operation_type="llm_text",
             tokens_in=self._finops_tokens_in,
             tokens_out=self._finops_tokens_out,
             tool_calls_count=self._tool_calls_count,
@@ -323,6 +337,16 @@ class MarketIntelligenceAgent:
             user_email=user_email,
             model_name=self.model_name,
         )
+        executed_queries = list(self._executed_queries or [])
+        if executed_queries:
+            log_finops_metric(
+                agent_name="Tasador",
+                provider="serper",
+                operation_type="web_search",
+                credits_used=len(executed_queries),
+                case_id=case_id,
+                user_email=user_email,
+            )
 
     def _maybe_knowledge_gap_alert(
         self,
@@ -456,15 +480,14 @@ class MarketIntelligenceAgent:
                 if transient and attempt < 2:
                     time.sleep(_GEMINI_RETRY_DELAYS_SEC[attempt])
                     continue
-                if transient:
-                    create_system_alert(
-                        alert_type="FINOPS_TIMEOUT",
-                        severity="high",
-                        message=f"Gemini no disponible tras 3 intentos (Tasador): {exc}",
-                        case_id=case_id,
-                        user_email=user_email,
-                        metadata_json={"agent": "Tasador", "model": self.model_name},
-                    )
+                create_system_alert(
+                    alert_type="FINOPS_TIMEOUT",
+                    severity="high",
+                    message=f"Error Gemini en Tasador: {exc}",
+                    case_id=case_id,
+                    user_email=user_email,
+                    metadata_json={"error_trace": str(exc)},
+                )
                 raise GeminiAPIError(str(exc)) from exc
         if last_exc is not None:
             raise GeminiAPIError(str(last_exc)) from last_exc

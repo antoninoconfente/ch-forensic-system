@@ -1427,6 +1427,9 @@ def index_page():
         "uploaded_paths": [],
         "detail_tab": "sintesis",
     }
+    _landing = app.storage.user.pop("ch_post_login_view", None)
+    if _landing in {"main", "library", "lots"}:
+        state["current_view"] = _landing
 
     with ui.dialog() as zoom_dialog, ui.card().classes("bg-[#F3EFE6] border border-[#141413] rounded-none p-4 max-w-3xl w-full shadow-none"):
         zoom_title = ui.label("").classes("micro-coord mb-2")
@@ -1468,10 +1471,8 @@ def index_page():
                 editorial_button("LOTES COMERCIALES", on_click=lambda: navigate("lots"), small=True)
                 if is_master():
                     ui.html("<span class='text-[#141413]'>/</span>")
-                    editorial_button(
-                        "MASTER CONTROL",
-                        on_click=lambda: ui.navigate.to("/master-control"),
-                        small=True,
+                    ui.link("MASTER CONTROL", "/master-control").classes(
+                        "micro-coord text-[#141413] no-underline hover:underline cursor-pointer uppercase"
                     )
                 ui.html("<span class='text-[#141413]'>/</span>")
 
@@ -1721,6 +1722,7 @@ def index_page():
                                     agent,
                                     JEWELRY_RIGOR_INSTRUCTIONS,
                                     prior_case_extras={"user_email": current_email},
+                                    user_email=current_email,
                                 )
                                 investigation = await run.io_bound(council_fn)
                                 notify_ai_errors(investigation.get("ai_connection_errors"))
@@ -2522,7 +2524,8 @@ def index_page():
                                 allow_network=allow_net,
                             )
                             payload = dict(get_case_view_model(case_id) or case_metadata or {})
-                            payload["user_email"] = get_current_user_email()
+                            current_email = get_current_user_email()
+                            payload["user_email"] = current_email
                             result = await run.io_bound(
                                 expert_council.recalculate_market_and_buyers,
                                 case_id=case_id,
@@ -2533,6 +2536,7 @@ def index_page():
                                 case_folder=scratch,
                                 legacy_agent=agent,
                                 force_bypass=True,
+                                user_email=current_email,
                             )
                             notify_ai_errors(result.get("ai_connection_errors"))
                             updated = result.get("dictamen_text") or ""

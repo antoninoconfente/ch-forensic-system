@@ -5,9 +5,14 @@ import os
 import uuid
 import time
 from PIL import Image, ImageChops
-from database.client import supabase
+from database.client import log_finops_metric, supabase
 
-def get_visual_context(image_paths: list[str]) -> str:
+def get_visual_context(
+    image_paths: list[str],
+    *,
+    case_id: str | None = None,
+    user_email: str | None = None,
+) -> str:
     """Sube la imagen a Supabase Storage con Auto-Crop, genera una URL absoluta y consulta SerpApi (Google Lens)."""
     # Nueva API Key de SerpApi inyectada directamente
     api_key = "dc551cfa513bb6d364a342fa1baea27f78067a02c860535eaff469e0e6519df2"
@@ -73,6 +78,14 @@ def get_visual_context(image_paths: list[str]) -> str:
         
         response = requests.get(endpoint, params=params, timeout=20)
         response.raise_for_status()
+        log_finops_metric(
+            agent_name="Forense",
+            provider="serpapi",
+            operation_type="visual_lens",
+            credits_used=1,
+            case_id=case_id,
+            user_email=user_email,
+        )
         data = response.json()
         
         # 5. Limpieza con Retraso Crítico

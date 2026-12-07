@@ -12,6 +12,7 @@ from database.client import (
     collect_expedient_evidence_paths,
     compose_rag_intake_query_text,
     generate_text_embedding,
+    log_finops_metric,
     search_historical_precedents,
     search_similar_historical_case,
 )
@@ -180,6 +181,16 @@ def run_rag_intercept(
             flush=True,
         )
         return empty
+
+    tokens_in_est = max(1, len(query_text) // 4)
+    log_finops_metric(
+        agent_name="Orquestador",
+        provider="openai",
+        operation_type="embedding",
+        tokens_in=tokens_in_est,
+        case_id=exclude_case_id or str(meta.get("case_id") or "").strip() or None,
+        user_email=(meta.get("user_email") or "").strip() or None,
+    )
 
     combined_context = (evidencia_texto or "").strip()
     if meta.get("context_notes") and str(meta.get("context_notes")).strip() not in combined_context:
