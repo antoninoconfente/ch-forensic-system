@@ -1,4 +1,4 @@
-"""Master Control — telemetría FinOps e inbox de excepciones (rol master)."""
+"""Master Control — consola FinOps, latencias, alertas y gobierno de usuarios (rol master)."""
 
 from __future__ import annotations
 
@@ -9,16 +9,16 @@ from datetime import datetime
 from nicegui import app, run, ui
 
 from auth.supabase_auth import (
+    admin_create_user,
+    admin_delete_user,
     get_current_role,
     is_master,
     role_display_label,
     sign_out,
 )
 from database.client import (
-    create_user_profile,
-    delete_user_profile,
     list_cases,
-    list_finops_metrics,
+    list_finops_case_summaries,
     list_system_alerts,
     list_user_profiles,
     resolve_system_alert,
@@ -27,10 +27,34 @@ from database.client import (
 from ui.theme import EDITORIAL_CSS, editorial_button
 
 _USER_ROLE_OPTIONS = ["analyst", "viewer", "admin", "master"]
-_ROW_GRID = "w-full grid grid-cols-1 md:grid-cols-6 gap-3 items-center py-3 border-b border-[#B8B2A4]"
+
+_CH_BG = "bg-[#f5f2e9]"
+_CH_CARD = "w-full border border-[#e3dec3] bg-white rounded-none shadow-none"
+_CH_RULE = "border-[#e3dec3]"
+_CH_INK = "text-[#141413]"
+_CH_MUTED = "text-[#625E57]"
+
+_USER_ROW_GRID = (
+    "w-full grid grid-cols-1 xl:grid-cols-8 gap-3 items-center py-3 "
+    f"border-b {_CH_RULE}"
+)
+_MASTER_ROW_GRID = (
+    "w-full grid grid-cols-1 lg:grid-cols-8 gap-2 items-center py-2 "
+    f"border-b {_CH_RULE} font-sans text-sm"
+)
 
 
 def _fmt_dt(iso: str | None) -> str:
+    if not iso:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return iso[:19] if iso else "—"
+
+
+def _fmt_dt_short(iso: str | None) -> str:
     if not iso:
         return "—"
     try:
@@ -40,10 +64,24 @@ def _fmt_dt(iso: str | None) -> str:
         return iso[:16] if iso else "—"
 
 
-def _fmt_finops_cost(value: float | str | None) -> str:
+def _fmt_cost_usd(value: float | str | None) -> str:
+    try:
+        return f"${float(value or 0):.6f}"
+    except (TypeError, ValueError):
+        return "$0.000000"
+
+
+def _fmt_cost_plain(value: float | str | None) -> str:
     if isinstance(value, str) and value.strip():
-        return value
+        return value.strip()
     return f"{float(value or 0):.6f}"
+
+
+def _fmt_seconds(value: float | int | None) -> str:
+    try:
+        return f"{float(value or 0):.2f} s"
+    except (TypeError, ValueError):
+        return "0.00 s"
 
 
 def _render_master_top_navigation(*, on_master_page: bool = True) -> None:
@@ -58,7 +96,7 @@ def _render_master_top_navigation(*, on_master_page: bool = True) -> None:
         app.storage.user["ch_post_login_view"] = view
         ui.navigate.to("/")
 
-    with ui.row().classes("w-full justify-between items-center pb-2 border-b border-[#141413] mb-6"):
+    with ui.row().classes(f"w-full justify-between items-center pb-2 border-b border-[#141413] mb-6"):
         with ui.column().classes("gap-1"):
             ui.html("<span class='micro-coord'>MC-00 // CH CURIOSITIES HUNTER</span>")
             ui.html(f"<span class='editorial-status-badge editorial-status-badge--archived'>{user_line}</span>")
@@ -96,24 +134,29 @@ def build_master_dashboard_view() -> None:
         ui.navigate.to("/")
         return
 
-    with ui.column().classes("w-full min-h-screen px-6 md:px-12 py-10 gap-10 bg-[#F3EFE6]"):
+    filter_state: dict = {
+        "selected_user": None,
+        "search_case_id": "",
+        "selected_case_id": None,
+    }
+
+    with ui.column().classes(f"w-full min-h-screen px-6 md:px-12 py-10 gap-8 {_CH_BG}"):
         _render_master_top_navigation(on_master_page=True)
 
         with ui.row().classes("w-full justify-between items-end border-b border-[#141413] pb-4"):
             with ui.column().classes("gap-2"):
                 ui.html("<span class='micro-coord'>MC-01 // MASTER CONTROL</span>")
                 ui.html(
-                    "<h1 class='masthead-title m-0 text-3xl md:text-5xl'>Telemetría & Excepciones</h1>"
+                    "<h1 class='masthead-title m-0 text-3xl md:text-5xl editorial-serif'>"
+                    "Consola Operativa</h1>"
+                )
+                ui.html(
+                    "<p class='m-0 text-sm font-sans text-[#625E57]'>"
+                    "FinOps · latencias · excepciones · gobierno de usuarios</p>"
                 )
 
-            def refresh_all() -> None:
-                dashboard_body.refresh()
-                user_governance.refresh()
-
-            editorial_button("ACTUALIZAR", on_click=refresh_all, small=True)
-
         with ui.dialog() as delete_user_dialog, ui.card().classes(
-            "bg-[#F3EFE6] border border-[#141413] rounded-none p-6 gap-4 min-w-[320px]"
+            f"{_CH_CARD} p-6 gap-4 min-w-[320px] max-w-lg"
         ):
             delete_user_prompt = ui.label("").classes("text-sm")
             pending_delete_user: dict = {"user_id": "", "email": ""}
@@ -121,14 +164,18 @@ def build_master_dashboard_view() -> None:
             async def confirm_delete_user() -> None:
                 uid = pending_delete_user.get("user_id") or ""
                 try:
-                    ok = await run.io_bound(delete_user_profile, uid)
+                    ok = await run.io_bound(admin_delete_user, uid)
                     if ok:
-                        ui.notify("Usuario eliminado correctamente", type="positive")
+                        ui.notify("Usuario revocado y perfil eliminado", type="positive")
                         delete_user_dialog.close()
+                        operations_console.refresh()
                         user_governance.refresh()
+                        _reload_user_filter_options()
                     else:
                         ui.notify("Usuario no encontrado", type="warning")
                 except ValueError as exc:
+                    ui.notify(str(exc), type="negative")
+                except RuntimeError as exc:
                     ui.notify(str(exc), type="negative")
                 except Exception as exc:
                     ui.notify(f"Error al borrar: {exc}", type="negative")
@@ -137,43 +184,290 @@ def build_master_dashboard_view() -> None:
                 editorial_button("CANCELAR", on_click=delete_user_dialog.close, small=True)
                 editorial_button("CONFIRMAR BORRADO", on_click=confirm_delete_user, small=True)
 
-        @ui.refreshable
-        def dashboard_body():
-            open_alerts = list_system_alerts(status="OPEN", limit=100)
-            metrics = list_finops_metrics(limit=15)
+        # —— Barra de filtros (persistente, fuera del refreshable) ——
+        with ui.card().classes(f"{_CH_CARD} p-5 gap-4"):
+            ui.html("<span class='micro-coord'>FILTROS EN VIVO</span>")
+            user_filter_options: dict[str, str] = {"__all__": "Todos"}
 
-            ui.html(
-                "<span class='micro-coord'>INBOX DE EXCEPCIONES Y ALERTAS SISTÉMICAS</span>"
+            def _reload_user_filter_options() -> None:
+                profiles = list_user_profiles(limit=200)
+                user_filter_options.clear()
+                user_filter_options["__all__"] = "Todos"
+                for prof in profiles:
+                    mail = (prof.get("email") or "").strip()
+                    if mail:
+                        user_filter_options[mail] = mail
+                user_select.options = user_filter_options
+                if filter_state["selected_user"]:
+                    user_select.value = filter_state["selected_user"]
+                else:
+                    user_select.value = "__all__"
+
+            user_select = ui.select(
+                user_filter_options,
+                value="__all__",
+                label="Usuario",
+            ).classes("min-w-[220px] border border-[#141413]")
+
+            case_search_input = ui.input(
+                label="Expediente",
+                placeholder="EXP-CH-...",
+            ).classes("min-w-[220px] border border-[#141413] font-mono")
+
+            def _sync_filters_from_widgets() -> None:
+                picked = user_select.value
+                filter_state["selected_user"] = None if picked in (None, "", "__all__") else str(picked)
+                filter_state["search_case_id"] = (case_search_input.value or "").strip()
+
+            def _apply_filters_and_refresh() -> None:
+                _sync_filters_from_widgets()
+                operations_console.refresh()
+
+            def _clear_filters() -> None:
+                filter_state["selected_user"] = None
+                filter_state["search_case_id"] = ""
+                filter_state["selected_case_id"] = None
+                user_select.value = "__all__"
+                case_search_input.value = ""
+                operations_console.refresh()
+
+            def _refresh_all() -> None:
+                _sync_filters_from_widgets()
+                _reload_user_filter_options()
+                operations_console.refresh()
+                user_governance.refresh()
+
+            with ui.row().classes("w-full gap-3 flex-wrap items-end"):
+                with ui.column().classes("gap-0"):
+                    user_select
+                with ui.column().classes("gap-0"):
+                    case_search_input
+                editorial_button("LIMPIAR FILTROS", on_click=_clear_filters, small=True)
+                editorial_button("ACTUALIZAR", on_click=_refresh_all, small=True)
+
+            user_select.on("update:model-value", lambda _: _apply_filters_and_refresh())
+            case_search_input.on("keydown.enter", lambda _: _apply_filters_and_refresh())
+
+        @ui.refreshable
+        def operations_console():
+            user_mail = filter_state.get("selected_user")
+            case_needle = (filter_state.get("search_case_id") or "").strip() or None
+            summaries = list_finops_case_summaries(
+                user_email=user_mail,
+                case_id=case_needle,
+                limit=250,
             )
-            if not open_alerts:
+            open_alerts = list_system_alerts(status="OPEN", limit=100)
+            open_alert_count = len(open_alerts)
+
+            total_cost = round(sum(float(s.get("total_cost_usd") or 0) for s in summaries), 6)
+            total_time_s = sum(float(s.get("total_time_s") or 0) for s in summaries)
+            avg_time_s = (total_time_s / len(summaries)) if summaries else 0.0
+            total_calls = sum(int(s.get("events_count") or 0) for s in summaries)
+
+            # —— 1. KPIs ——
+            ui.html("<span class='micro-coord mt-2'>INDICADORES GLOBALES (SELECCIÓN ACTUAL)</span>")
+            with ui.row().classes("w-full gap-4 flex-wrap"):
+                kpi_specs = [
+                    ("GASTO TOTAL ($ USD)", _fmt_cost_usd(total_cost), "font-mono"),
+                    ("TIEMPO MEDIO / EXPEDIENTE", _fmt_seconds(avg_time_s), "font-mono"),
+                    ("EXPEDIENTES AUDITADOS", str(len(summaries)), "font-mono"),
+                    ("ALERTAS ABIERTAS", str(open_alert_count), "font-mono"),
+                ]
+                for label, value, extra in kpi_specs:
+                    with ui.card().classes(f"{_CH_CARD} p-4 min-w-[200px] flex-1 gap-1"):
+                        ui.html(f"<span class='micro-coord {_CH_MUTED}'>{html.escape(label)}</span>")
+                        ui.html(
+                            f"<span class='text-xl md:text-2xl {_CH_INK} {extra}'>"
+                            f"{html.escape(value)}</span>"
+                        )
+
+            active_filter_bits: list[str] = []
+            if user_mail:
+                active_filter_bits.append(f"usuario={user_mail}")
+            if case_needle:
+                active_filter_bits.append(f"expediente∋{case_needle}")
+            if active_filter_bits:
                 ui.html(
-                    "<p class='micro-coord text-[#625E57] m-0'>Sin alertas abiertas en este momento.</p>"
+                    f"<p class='m-0 text-xs font-mono {_CH_MUTED}'>Filtro activo: "
+                    f"{html.escape(' · '.join(active_filter_bits))}</p>"
                 )
-            for alert in open_alerts:
+
+            # —— 2. Tabla maestra ——
+            ui.html("<span class='micro-coord mt-6'>AUDITORÍA POR EXPEDIENTE</span>")
+
+            if not summaries:
+                ui.html(
+                    f"<p class='micro-coord {_CH_MUTED} m-0 py-4'>"
+                    "Sin expedientes para los filtros actuales.</p>"
+                )
+            else:
+                with ui.column().classes(f"{_CH_CARD} p-3 gap-0"):
+                    with ui.row().classes(f"{_MASTER_ROW_GRID} border-b-2 border-[#141413] micro-coord"):
+                        ui.label("EXPEDIENTE")
+                        ui.label("USUARIO")
+                        ui.label("ÚLTIMA EJECUCIÓN")
+                        ui.label("LLAMADAS")
+                        ui.label("TIEMPO TOTAL (s)")
+                        ui.label("COSTE TOTAL ($)")
+                        ui.label("ACCIÓN")
+                        ui.label("")
+
+                    for summary in summaries:
+                        cid = str(summary.get("case_id") or "—")
+
+                        def _open_trace(case_key: str = cid) -> None:
+                            filter_state["selected_case_id"] = case_key
+                            operations_console.refresh()
+
+                        with ui.row().classes(_MASTER_ROW_GRID):
+                            ui.label(cid).classes("font-mono text-xs break-all")
+                            ui.label(str(summary.get("user_email") or "—")).classes(
+                                "text-xs break-all"
+                            )
+                            ui.label(_fmt_dt_short(summary.get("last_event_at"))).classes(
+                                "font-mono text-xs"
+                            )
+                            ui.label(str(int(summary.get("events_count") or 0))).classes(
+                                "font-mono"
+                            )
+                            ui.label(f"{float(summary.get('total_time_s') or 0):.2f}").classes(
+                                "font-mono"
+                            )
+                            ui.label(
+                                _fmt_cost_plain(summary.get("total_cost_usd"))
+                            ).classes("font-mono")
+                            editorial_button("VER TRAZA", on_click=_open_trace, small=True)
+                            ui.label("")
+
+                    with ui.row().classes(
+                        f"{_MASTER_ROW_GRID} bg-[#faf8f2] font-mono text-xs border-t-2 border-[#141413]"
+                    ):
+                        ui.label("TOTALES").classes("micro-coord")
+                        ui.label("")
+                        ui.label("")
+                        ui.label(str(total_calls))
+                        ui.label(f"{total_time_s:.2f}")
+                        ui.label(_fmt_cost_plain(total_cost))
+                        ui.label("")
+                        ui.label("")
+
+            # —— Panel traza ——
+            trace_id = filter_state.get("selected_case_id")
+            if trace_id:
+                trace_summary = next(
+                    (s for s in summaries if str(s.get("case_id")) == str(trace_id)),
+                    None,
+                )
+                if trace_summary is None:
+                    extra = list_finops_case_summaries(case_id=str(trace_id), limit=5)
+                    trace_summary = next(
+                        (s for s in extra if str(s.get("case_id")) == str(trace_id)),
+                        extra[0] if extra else None,
+                    )
+
+                ui.html("<span class='micro-coord mt-8'>TRAZA DETALLADA DEL EXPEDIENTE</span>")
+                with ui.card().classes(f"{_CH_CARD} p-5 gap-4"):
+                    if not trace_summary:
+                        ui.html(f"<p class='m-0 {_CH_MUTED}'>Sin datos de traza para {html.escape(str(trace_id))}.</p>")
+                    else:
+                        with ui.row().classes("w-full justify-between items-start flex-wrap gap-3"):
+                            with ui.column().classes("gap-1"):
+                                ui.html(
+                                    f"<span class='text-lg editorial-serif'>{html.escape(str(trace_id))}</span>"
+                                )
+                                ui.html(
+                                    f"<span class='micro-coord'>Usuario: "
+                                    f"{html.escape(str(trace_summary.get('user_email') or '—'))}</span>"
+                                )
+                            def _close_trace() -> None:
+                                filter_state["selected_case_id"] = None
+                                operations_console.refresh()
+
+                            editorial_button("CERRAR TRAZA", on_click=_close_trace, small=True)
+
+                        step_rows = []
+                        for step in trace_summary.get("steps") or []:
+                            tin = int(step.get("tokens_in") or 0)
+                            tout = int(step.get("tokens_out") or 0)
+                            step_rows.append(
+                                {
+                                    "id": step.get("id"),
+                                    "created_at": _fmt_dt(step.get("created_at")),
+                                    "agent_name": step.get("agent_name") or "—",
+                                    "provider": (step.get("provider") or "—").upper(),
+                                    "operation_type": step.get("operation_type") or "—",
+                                    "tokens": f"{tin} / {tout}",
+                                    "credits_used": int(step.get("credits_used") or 0),
+                                    "execution_time_s": f"{float(step.get('execution_time_s') or 0):.2f}",
+                                    "cost_usd": step.get("cost_usd_formatted")
+                                    or _fmt_cost_plain(step.get("cost_usd")),
+                                }
+                            )
+
+                        trace_cols = [
+                            {"name": "created_at", "label": "Hora", "field": "created_at"},
+                            {"name": "agent_name", "label": "Agente", "field": "agent_name"},
+                            {"name": "provider", "label": "Proveedor", "field": "provider"},
+                            {"name": "operation_type", "label": "Operación", "field": "operation_type"},
+                            {"name": "tokens", "label": "Tokens In/Out", "field": "tokens"},
+                            {"name": "credits_used", "label": "Créditos", "field": "credits_used"},
+                            {"name": "execution_time_s", "label": "Tiempo Real (s)", "field": "execution_time_s"},
+                            {"name": "cost_usd", "label": "Coste ($)", "field": "cost_usd"},
+                        ]
+                        ui.table(
+                            columns=trace_cols,
+                            rows=step_rows,
+                            row_key="id",
+                        ).classes(f"w-full border border-[#e3dec3] font-mono text-xs")
+
+                        with ui.row().classes(
+                            f"w-full justify-end gap-6 py-2 border-t {_CH_RULE} font-mono text-sm"
+                        ):
+                            ui.label("TOTAL EXPEDIENTE")
+                            ui.label(
+                                f"Tiempo real: {_fmt_seconds(trace_summary.get('total_time_s'))}"
+                            )
+                            ui.label(
+                                f"Coste: {_fmt_cost_usd(trace_summary.get('total_cost_usd'))}"
+                            )
+
+            # —— 3. Inbox alertas ——
+            ui.html("<span class='micro-coord mt-10'>INBOX DE EXCEPCIONES Y ALERTAS SISTÉMICAS</span>")
+            inbox_alerts = list_system_alerts(status="OPEN", limit=50)
+            if not inbox_alerts:
+                ui.html(
+                    f"<p class='micro-coord {_CH_MUTED} m-0 py-3'>"
+                    "✓ Sin alertas abiertas — estado limpio.</p>"
+                )
+            for alert in inbox_alerts:
                 aid = int(alert.get("id") or 0)
-                with ui.card().classes(
-                    "w-full border border-[#B8B2A4] bg-[#F3EFE6] rounded-none shadow-none p-5 gap-3"
-                ):
+                with ui.card().classes(f"{_CH_CARD} p-5 gap-3"):
                     with ui.row().classes("w-full justify-between items-start flex-wrap gap-2"):
                         ui.html(
-                            f"<span class='micro-coord'>#{aid} · {html.escape(str(alert.get('alert_type') or '—'))}"
-                            f" · {html.escape(str(alert.get('severity') or 'medium').upper())}</span>"
+                            f"<span class='micro-coord'>#{aid} · "
+                            f"{html.escape(str(alert.get('alert_type') or '—'))} · "
+                            f"{html.escape(str(alert.get('severity') or 'medium').upper())}</span>"
                         )
                         ui.html(
-                            f"<span class='micro-coord text-[#625E57]'>{_fmt_dt(alert.get('created_at'))}</span>"
+                            f"<span class='micro-coord {_CH_MUTED}'>{_fmt_dt_short(alert.get('created_at'))}</span>"
                         )
                     ui.html(
-                        f"<p class='m-0 text-sm'><strong>Expediente:</strong> "
+                        f"<p class='m-0 text-sm font-sans'><strong>Expediente:</strong> "
                         f"{html.escape(str(alert.get('case_id') or '—'))} · "
-                        f"<strong>Usuario:</strong> {html.escape(str(alert.get('user_email') or '—'))}</p>"
+                        f"<strong>Usuario:</strong> "
+                        f"{html.escape(str(alert.get('user_email') or '—'))}</p>"
                     )
                     ui.html(
-                        f"<p class='m-0 text-sm text-[#141413]'>{html.escape(str(alert.get('message') or ''))}</p>"
+                        f"<p class='m-0 text-sm {_CH_INK}'>"
+                        f"{html.escape(str(alert.get('message') or ''))}</p>"
                     )
                     meta = alert.get("metadata_json")
                     if meta:
                         with ui.expansion("Ver Traza Técnica", icon="bug_report").classes("w-full"):
-                            ui.code(json.dumps(meta, ensure_ascii=False, indent=2)).classes("w-full")
+                            ui.code(json.dumps(meta, ensure_ascii=False, indent=2)).classes(
+                                "w-full font-mono text-xs"
+                            )
 
                     async def mark_resolved(alert_id: int = aid) -> None:
                         ok = await run.io_bound(resolve_system_alert, alert_id)
@@ -181,47 +475,23 @@ def build_master_dashboard_view() -> None:
                             ui.notify("Alerta marcada como resuelta", type="positive")
                         else:
                             ui.notify("No se pudo resolver la alerta", type="negative")
-                        dashboard_body.refresh()
+                        operations_console.refresh()
 
                     editorial_button("MARCAR RESUELTA", on_click=mark_resolved, small=True)
 
-            ui.html("<span class='micro-coord mt-8'>RADAR FINOPS (ÚLTIMAS TRANSACCIONES)</span>")
-            finops_cols = [
-                {"name": "created_at", "label": "Fecha", "field": "created_at"},
-                {"name": "case_id", "label": "Expediente", "field": "case_id"},
-                {"name": "user_email", "label": "Usuario", "field": "user_email"},
-                {"name": "provider", "label": "Proveedor", "field": "provider"},
-                {"name": "agent_name", "label": "Agente", "field": "agent_name"},
-                {"name": "operation_type", "label": "Operación", "field": "operation_type"},
-                {"name": "cost_usd", "label": "Coste ($)", "field": "cost_usd"},
-            ]
-            finops_rows = []
-            for row in metrics:
-                finops_rows.append(
-                    {
-                        "id": row.get("id"),
-                        "created_at": _fmt_dt(row.get("created_at")),
-                        "case_id": row.get("case_id") or "—",
-                        "user_email": row.get("user_email") or "—",
-                        "provider": (row.get("provider") or "—").upper(),
-                        "agent_name": row.get("agent_name") or "—",
-                        "operation_type": row.get("operation_type") or "—",
-                        "cost_usd": _fmt_finops_cost(row.get("cost_usd")),
-                    }
-                )
-            ui.table(columns=finops_cols, rows=finops_rows, row_key="id").classes(
-                "w-full border border-[#B8B2A4] bg-[#F3EFE6]"
-            )
-
-        with ui.column().classes(
-            "w-full gap-4 mt-8 border border-[#B8B2A4] bg-[#F3EFE6] p-5 md:p-6"
-        ):
-            ui.html("<span class='micro-coord'>GOBIERNO DE USUARIOS</span>")
-
-            with ui.row().classes("w-full gap-4 flex-wrap items-end pb-4 border-b border-[#B8B2A4]"):
+        # —— 4. Gobierno de usuarios ——
+        ui.html("<span class='micro-coord mt-4'>GOBIERNO REAL DE USUARIOS</span>")
+        with ui.card().classes(f"{_CH_CARD} p-5 md:p-6 gap-5"):
+            ui.html("<span class='micro-coord'>ALTA EN SUPABASE AUTH</span>")
+            with ui.row().classes("w-full gap-4 flex-wrap items-end pb-4 border-b border-[#e3dec3]"):
                 new_user_email = ui.input(label="Email", placeholder="curator@ch.archive").classes(
                     "min-w-[240px] border border-[#141413]"
                 )
+                new_user_password = ui.input(
+                    label="Contraseña temporal",
+                    password=True,
+                    password_toggle_button=True,
+                ).props("minlength=8").classes("min-w-[240px] border border-[#141413]")
                 new_user_role = ui.select(
                     _USER_ROLE_OPTIONS,
                     value="analyst",
@@ -231,17 +501,20 @@ def build_master_dashboard_view() -> None:
                 async def create_user_handler() -> None:
                     try:
                         profile = await run.io_bound(
-                            create_user_profile,
+                            admin_create_user,
                             new_user_email.value or "",
+                            new_user_password.value or "",
                             new_user_role.value or "analyst",
                         )
                         ui.notify(
-                            f"Usuario guardado: {profile.get('email')}",
+                            f"Usuario creado en Auth: {profile.get('email')}",
                             type="positive",
                         )
                         new_user_email.value = ""
+                        new_user_password.value = ""
                         user_governance.refresh()
-                    except ValueError as exc:
+                        _reload_user_filter_options()
+                    except (ValueError, RuntimeError) as exc:
                         ui.notify(str(exc), type="negative")
                     except Exception as exc:
                         ui.notify(f"No se pudo crear el usuario: {exc}", type="negative")
@@ -251,17 +524,19 @@ def build_master_dashboard_view() -> None:
             @ui.refreshable
             def user_governance():
                 profiles = list_user_profiles(limit=200)
-                with ui.row().classes(f"{_ROW_GRID} border-b-2 border-[#141413] micro-coord"):
+                with ui.row().classes(f"{_USER_ROW_GRID} border-b-2 border-[#141413] micro-coord"):
                     ui.label("EMAIL")
                     ui.label("ROL ACTUAL")
                     ui.label("ALTA")
-                    ui.label("GASTO ACUM. ($)")
-                    ui.label("CAMBIAR ROL")
-                    ui.label("ACCIÓN")
+                    ui.label("EXPEDIENTES")
+                    ui.label("TIEMPO ACUM. (s)")
+                    ui.label("GASTO REAL ($)")
+                    ui.label("CAMBIAR ROL / GUARDAR")
+                    ui.label("ACCIONES")
 
                 if not profiles:
                     ui.html(
-                        "<p class='micro-coord text-[#625E57] m-0 py-4'>"
+                        f"<p class='micro-coord {_CH_MUTED} m-0 py-4'>"
                         "No hay perfiles en user_profiles.</p>"
                     )
                     return
@@ -270,15 +545,24 @@ def build_master_dashboard_view() -> None:
                     uid = profile.get("user_id") or ""
                     email = profile.get("email") or "—"
                     current_role = (profile.get("role") or "viewer").lower()
-                    cost_display = profile.get("finops_cost_usd_formatted") or _fmt_finops_cost(
+                    cost_display = profile.get("finops_cost_usd_formatted") or _fmt_cost_plain(
                         profile.get("finops_cost_usd")
                     )
+                    time_s = profile.get("finops_total_time_s")
+                    if time_s is None:
+                        time_s = round(int(profile.get("finops_total_time_ms") or 0) / 1000.0, 2)
+                    expedientes = int(profile.get("finops_case_count") or 0)
 
-                    with ui.row().classes(_ROW_GRID):
-                        ui.label(email).classes("text-sm break-all")
-                        ui.label(current_role.upper()).classes("micro-coord")
-                        ui.label(_fmt_dt(profile.get("created_at"))).classes("micro-coord")
+                    with ui.row().classes(_USER_ROW_GRID):
+                        ui.label(email).classes("text-sm break-all font-sans")
+                        ui.label(current_role.upper()).classes("micro-coord font-mono")
+                        ui.label(_fmt_dt_short(profile.get("created_at"))).classes(
+                            "micro-coord font-mono"
+                        )
+                        ui.label(str(expedientes)).classes("micro-coord font-mono")
+                        ui.label(f"{float(time_s):.2f}").classes("micro-coord font-mono")
                         ui.label(cost_display).classes("micro-coord font-mono")
+
                         role_select = ui.select(
                             _USER_ROLE_OPTIONS,
                             value=current_role,
@@ -306,8 +590,21 @@ def build_master_dashboard_view() -> None:
                             except Exception as exc:
                                 ui.notify(f"Error al guardar rol: {exc}", type="negative")
 
-                        with ui.row().classes("gap-2 flex-wrap"):
-                            editorial_button("GUARDAR ROL", on_click=save_role, small=True)
+                        with ui.column().classes("gap-2"):
+                            editorial_button("GUARDAR", on_click=save_role, small=True)
+
+                            def filter_by_user(user_email: str = email) -> None:
+                                filter_state["selected_user"] = user_email
+                                filter_state["selected_case_id"] = None
+                                user_select.value = user_email
+                                case_search_input.value = filter_state.get("search_case_id") or ""
+                                ui.notify(
+                                    f"Filtro de auditoría: {user_email}",
+                                    type="info",
+                                )
+                                operations_console.refresh()
+
+                            editorial_button("VER CASOS", on_click=filter_by_user, small=True)
 
                             def open_delete_dialog(
                                 user_id: str = uid,
@@ -316,8 +613,9 @@ def build_master_dashboard_view() -> None:
                                 pending_delete_user["user_id"] = user_id
                                 pending_delete_user["email"] = user_email
                                 delete_user_prompt.text = (
-                                    f"¿Eliminar el perfil de {user_email}? "
-                                    "Los registros FinOps y expedientes históricos no se borran."
+                                    f"¿Revocar el acceso de {user_email} en Supabase Auth y "
+                                    "eliminar su perfil? El historial de expedientes y costes "
+                                    "FinOps se conservará sin borrado."
                                 )
                                 delete_user_dialog.open()
 
@@ -325,4 +623,5 @@ def build_master_dashboard_view() -> None:
 
             user_governance()
 
-        dashboard_body()
+        _reload_user_filter_options()
+        operations_console()
