@@ -251,7 +251,7 @@ def update_user_role(user_id: str, new_role: str) -> dict:
         return _profile_to_dict(profile)
 
 
-def create_user_profile(email: str, role: str) -> dict:
+def create_user_profile(email: str, role: str, user_id: str | None = None) -> dict:
     """Alta o actualización idempotente de perfil por email (sin duplicar filas)."""
     from datetime import datetime, timezone
 
@@ -261,14 +261,16 @@ def create_user_profile(email: str, role: str) -> dict:
     role_norm = (role or "").strip().lower()
     if role_norm not in VALID_USER_ROLES:
         raise ValueError(f"Rol inválido: {role}. Use master, admin, analyst o viewer.")
+    real_uid = (user_id or "").strip()
 
     with SessionLocal() as session:
         profile = session.scalar(
             select(UserProfile).where(UserProfile.email == mail)
         )
         if profile is None:
+            new_uid = real_uid if real_uid else f"pending:{uuid.uuid4().hex}"
             profile = UserProfile(
-                user_id=f"pending:{uuid.uuid4().hex}",
+                user_id=new_uid,
                 email=mail,
                 role=role_norm,
                 created_at=datetime.now(timezone.utc),
@@ -277,6 +279,8 @@ def create_user_profile(email: str, role: str) -> dict:
         else:
             profile.email = mail
             profile.role = role_norm
+            if real_uid and str(profile.user_id).startswith("pending:"):
+                profile.user_id = real_uid
         session.commit()
         session.refresh(profile)
         session.expunge(profile)
@@ -1942,49 +1946,149 @@ def list_finops_metrics(limit: int = 200) -> list[dict]:
         return []
 
 
+def _finops_case_group_key(case_id: str | None) -> str:
+    cid = (case_id or "").strip()
+    return cid if cid else "SIN-EXPEDIENTE"
+
+
+def _finops_resolved_user_email(rows: list[FinOpsMetric]) -> str:
+    for row in rows:
+        ue = (row.user_email or "").strip()
+        if ue:
+            return ue
+    return "—"
+
+
+def _finops_case_summary_from_rows(case_key: str, group_rows: list[FinOpsMetric]) -> dict:
+    ordered = sorted(
+        group_rows,
+        key=lambda r: (
+            r.created_at or datetime.min.replace(tzinfo=timezone.utc),
+            r.id or 0,
+        ),
+    )
+    resolved_ue = _finops_resolved_user_email(ordered)
+    started = ordered[0].created_at if ordered else None
+    last_evt = ordered[-1].created_at if ordered else None
+    total_time_ms = sum(int(r.execution_time_ms or 0) for r in ordered)
+    total_cost = round(sum(float(r.cost_usd or 0.0) for r in ordered), 6)
+    steps: list[dict] = []
+    for row in ordered:
+        step = _finops_metric_to_dict(row)
+        step["execution_time_s"] = round((row.execution_time_ms or 0) / 1000.0, 2)
+        step["cost_usd_formatted"] = _format_finops_cost_usd(row.cost_usd)
+        steps.append(step)
+    return {
+        "case_id": case_key,
+        "user_email": resolved_ue,
+        "started_at": started.isoformat() if started else None,
+        "last_event_at": last_evt.isoformat() if last_evt else None,
+        "total_time_ms": total_time_ms,
+        "total_time_s": round(total_time_ms / 1000.0, 2),
+        "total_cost_usd": total_cost,
+        "total_cost_usd_formatted": _format_finops_cost_usd(total_cost),
+        "events_count": len(ordered),
+        "tokens_in": sum(int(r.tokens_in or 0) for r in ordered),
+        "tokens_out": sum(int(r.tokens_out or 0) for r in ordered),
+        "credits_used": sum(int(getattr(row, "credits_used", 0) or 0) for row in ordered),
+        "steps": steps,
+    }
+
+
+def _load_finops_metrics_grouped(
+    session,
+    *,
+    case_id_filter: str | None = None,
+) -> dict[str, list[FinOpsMetric]]:
+    stmt = select(FinOpsMetric).order_by(FinOpsMetric.created_at.asc(), FinOpsMetric.id.asc())
+    if case_id_filter:
+        needle = case_id_filter.strip()
+        if needle:
+            stmt = stmt.where(FinOpsMetric.case_id.ilike(f"%{needle}%"))
+    rows = session.scalars(stmt).all()
+    groups: dict[str, list[FinOpsMetric]] = {}
+    for row in rows:
+        key = _finops_case_group_key(row.case_id)
+        groups.setdefault(key, []).append(row)
+    return groups
+
+
+def list_finops_case_summaries(
+    user_email: str | None = None,
+    case_id: str | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    try:
+        with SessionLocal() as session:
+            groups = _load_finops_metrics_grouped(session, case_id_filter=case_id)
+        summaries = [_finops_case_summary_from_rows(key, rows) for key, rows in groups.items()]
+        if user_email:
+            filter_mail = _normalize_profile_email(user_email)
+            summaries = [
+                s
+                for s in summaries
+                if s.get("user_email") != "—"
+                and _normalize_profile_email(str(s.get("user_email"))) == filter_mail
+            ]
+        summaries.sort(key=lambda s: s.get("last_event_at") or "", reverse=True)
+        return summaries[: max(1, int(limit))]
+    except Exception as exc:
+        print(f"[FINOPS] list_finops_case_summaries falló: {exc}", flush=True)
+        return []
+
+
+def _finops_user_aggregate_from_groups(
+    profile_email: str,
+    groups: dict[str, list[FinOpsMetric]],
+) -> dict:
+    mail_norm = _normalize_profile_email(profile_email)
+    events = 0
+    cost = 0.0
+    time_ms = 0
+    case_ids: list[str] = []
+    for case_key, group_rows in groups.items():
+        resolved = _finops_resolved_user_email(group_rows)
+        if resolved == "—":
+            continue
+        if _normalize_profile_email(resolved) != mail_norm:
+            continue
+        events += len(group_rows)
+        cost += sum(float(r.cost_usd or 0.0) for r in group_rows)
+        time_ms += sum(int(r.execution_time_ms or 0) for r in group_rows)
+        if case_key != "SIN-EXPEDIENTE":
+            case_ids.append(case_key)
+    case_ids = list(dict.fromkeys(case_ids))
+    cost_r = round(cost, 6)
+    return {
+        "finops_events": events,
+        "finops_cost_usd": cost_r,
+        "finops_cost_usd_formatted": _format_finops_cost_usd(cost_r),
+        "finops_case_count": len(case_ids),
+        "finops_total_time_ms": time_ms,
+        "finops_total_time_s": round(time_ms / 1000.0, 2),
+        "case_ids": case_ids,
+    }
+
+
 def list_user_profiles(limit: int = 100) -> list[dict]:
     try:
-        from sqlalchemy import func
-
         with SessionLocal() as session:
-            stmt = (
-                select(
-                    UserProfile.user_id,
-                    UserProfile.email,
-                    UserProfile.role,
-                    UserProfile.created_at,
-                    func.count(FinOpsMetric.id).label("finops_events"),
-                    func.coalesce(func.sum(FinOpsMetric.cost_usd), 0.0).label("finops_cost_usd"),
-                    func.count(func.distinct(FinOpsMetric.case_id)).label("finops_case_count"),
-                )
-                .outerjoin(
-                    FinOpsMetric,
-                    func.lower(func.trim(func.coalesce(FinOpsMetric.user_email, "")))
-                    == UserProfile.email,
-                )
-                .group_by(
-                    UserProfile.user_id,
-                    UserProfile.email,
-                    UserProfile.role,
-                    UserProfile.created_at,
-                )
+            profiles = session.scalars(
+                select(UserProfile)
                 .order_by(UserProfile.created_at.desc())
                 .limit(max(1, int(limit)))
-            )
-            rows = session.execute(stmt).all()
+            ).all()
+            groups = _load_finops_metrics_grouped(session, case_id_filter=None)
             payload: list[dict] = []
-            for row in rows:
-                cost = float(row.finops_cost_usd or 0.0)
+            for profile in profiles:
+                agg = _finops_user_aggregate_from_groups(profile.email, groups)
                 payload.append(
                     {
-                        "user_id": row.user_id,
-                        "email": row.email,
-                        "role": row.role,
-                        "created_at": row.created_at.isoformat() if row.created_at else None,
-                        "finops_events": int(row.finops_events or 0),
-                        "finops_cost_usd": cost,
-                        "finops_cost_usd_formatted": _format_finops_cost_usd(cost),
-                        "finops_case_count": int(row.finops_case_count or 0),
+                        "user_id": profile.user_id,
+                        "email": profile.email,
+                        "role": profile.role,
+                        "created_at": profile.created_at.isoformat() if profile.created_at else None,
+                        **agg,
                     }
                 )
             return payload

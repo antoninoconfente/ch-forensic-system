@@ -76,6 +76,7 @@ def get_visual_context(
             "api_key": api_key
         }
         
+        t0 = time.perf_counter()
         response = requests.get(endpoint, params=params, timeout=20)
         response.raise_for_status()
         log_finops_metric(
@@ -83,6 +84,7 @@ def get_visual_context(
             provider="serpapi",
             operation_type="visual_lens",
             credits_used=1,
+            execution_time_ms=int((time.perf_counter() - t0) * 1000),
             case_id=case_id,
             user_email=user_email,
         )

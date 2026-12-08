@@ -129,6 +129,7 @@ class MarketIntelligenceAgent:
         self._finops_tokens_in = 0
         self._finops_tokens_out = 0
         self._executed_queries: list[str] = []
+        self._serper_time_ms: int = 0
 
     def reset_api_metrics(self) -> None:
         self._api_metrics_buffer = []
@@ -155,6 +156,7 @@ class MarketIntelligenceAgent:
         self._finops_tokens_in = 0
         self._finops_tokens_out = 0
         self._executed_queries = []
+        self._serper_time_ms = 0
         resolved_email = (user_email or "").strip() or None
         if not resolved_email and isinstance(prior_market_report, dict):
             resolved_email = (prior_market_report.get("user_email") or "").strip() or None
@@ -289,7 +291,9 @@ class MarketIntelligenceAgent:
             if q:
                 self._executed_queries.append(q)
             try:
+                t_serper = time.perf_counter()
                 result = search_live_auction_records(query)
+                self._serper_time_ms += int((time.perf_counter() - t_serper) * 1000)
             except Exception as exc:
                 create_system_alert(
                     alert_type="TOOL_CALL_ERROR",
@@ -344,6 +348,7 @@ class MarketIntelligenceAgent:
                 provider="serper",
                 operation_type="web_search",
                 credits_used=len(executed_queries),
+                execution_time_ms=self._serper_time_ms,
                 case_id=case_id,
                 user_email=user_email,
             )

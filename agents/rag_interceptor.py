@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import time
 from typing import Any
 
 from agents.schemas import coerce_llm_valuation_amount, format_valuation_band
@@ -174,7 +175,9 @@ def run_rag_intercept(
         )
         return empty
 
+    t0 = time.perf_counter()
     vector = generate_text_embedding(query_text)
+    embedding_time_ms = int((time.perf_counter() - t0) * 1000)
     if not vector:
         print(
             f"[RAG] top_score=None candidate=None threshold={threshold:.4f} motivo=embedding_no_generado",
@@ -188,6 +191,7 @@ def run_rag_intercept(
         provider="openai",
         operation_type="embedding",
         tokens_in=tokens_in_est,
+        execution_time_ms=embedding_time_ms,
         case_id=exclude_case_id or str(meta.get("case_id") or "").strip() or None,
         user_email=(meta.get("user_email") or "").strip() or None,
     )

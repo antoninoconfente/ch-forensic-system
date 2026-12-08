@@ -962,6 +962,10 @@ class ExpertCouncilOrchestrator:
         if (user_email or "").strip():
             prior_extras["user_email"] = (user_email or "").strip()
         pipeline_user_email = (prior_extras.get("user_email") or "").strip() or get_current_user_email()
+        if pipeline_user_email:
+            prior_extras["user_email"] = pipeline_user_email
+        if (case_id or "").strip():
+            prior_extras["case_id"] = (case_id or "").strip()
         from utils.resolved_audit_trail import bootstrap_resolved_audit_trail
 
         resolved_audit_trail = bootstrap_resolved_audit_trail(prior_extras)
@@ -1267,6 +1271,8 @@ class ExpertCouncilOrchestrator:
         draft_extras["question_answers"] = prior_extras.get("question_answers") or {}
         draft_extras["resolved_audit_trail"] = list(resolved_audit_trail or [])
         draft_extras.setdefault("resolved_questions", prior_extras.get("resolved_questions") or [])
+        if pipeline_user_email:
+            draft_extras["user_email"] = pipeline_user_email
         dossier_seed = {
             "forensic_report": forensic_dump or prior_forensic_report or {},
             "market_valuation_report": market_dump or prior_extras.get("market_valuation_report") or {},
@@ -1294,6 +1300,8 @@ class ExpertCouncilOrchestrator:
             "resolved_audit_trail": resolved_audit_trail,
             "status": prior_extras.get("status") or "draft",
         }
+        if pipeline_user_email:
+            pipeline_meta["user_email"] = pipeline_user_email
         pipeline_meta = apply_expedient_state_transition(pipeline_meta, dictamen_text)
         draft_extras["workflow_state"] = pipeline_meta.get("workflow_state")
         if str(pipeline_meta.get("status") or "").lower() == "dictaminado":
@@ -1362,6 +1370,10 @@ class ExpertCouncilOrchestrator:
             metadata["user_email"] = (user_email or "").strip()
         prior_market = metadata.get("market_valuation_report") or {}
         pipeline_user_email = (metadata.get("user_email") or "").strip() or get_current_user_email()
+        if pipeline_user_email:
+            metadata["user_email"] = pipeline_user_email
+        if (case_id or "").strip():
+            metadata["case_id"] = (case_id or "").strip()
         parsed_forensic: ForensicReport | None = None
         forensic_raw = metadata.get("forensic_report") or {}
         expert_entries = normalize_expert_evidence(metadata.get("expert_evidence"))

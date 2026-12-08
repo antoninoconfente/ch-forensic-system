@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
 
 from dotenv import load_dotenv
 from nicegui import app
 from supabase import create_client
 
-from database.client import get_or_create_user_profile
+from database.client import (
+    SessionLocal,
+    _guard_last_master,
+    create_user_profile,
+    delete_user_profile,
+    get_or_create_user_profile,
+)
+from database.models import UserProfile, VALID_USER_ROLES
 
 load_dotenv()
 
 _auth_client = None
+_admin_auth_client = None
 SESSION_KEY = "auth_session"
 ROLE_LABELS = {
     "master": "MASTER",
@@ -44,6 +53,85 @@ def get_auth_client():
         )
     _auth_client = create_client(url, key)
     return _auth_client
+
+
+def get_admin_auth_client():
+    """Cliente Supabase Auth con service role (operaciones admin)."""
+    global _admin_auth_client
+    if _admin_auth_client is not None:
+        return _admin_auth_client
+    url = os.environ.get("SUPABASE_URL")
+    service_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    if not url:
+        raise RuntimeError("Configura SUPABASE_URL en Railway / .env.")
+    if not service_key:
+        raise RuntimeError(
+            "Configura SUPABASE_SERVICE_ROLE_KEY en Railway / .env para operaciones administrativas de Auth."
+        )
+    _admin_auth_client = create_client(url, service_key)
+    return _admin_auth_client
+
+
+def _validate_admin_email(email: str) -> str:
+    cleaned = (email or "").strip().casefold()
+    if not cleaned or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", cleaned):
+        raise ValueError("Formato de email inválido.")
+    return cleaned
+
+
+def admin_create_user(email: str, password: str, role: str) -> dict:
+    """Crea usuario en Supabase Auth (confirmado) y perfil en PostgreSQL."""
+    cleaned_email = _validate_admin_email(email)
+    if not password or len(password) < 8:
+        raise ValueError("La contraseña debe tener al menos 8 caracteres.")
+    role_norm = (role or "").strip().lower()
+    if role_norm not in VALID_USER_ROLES:
+        raise ValueError(f"Rol inválido: {role}. Use master, admin, analyst o viewer.")
+
+    client = get_admin_auth_client()
+    try:
+        response = client.auth.admin.create_user(
+            {"email": cleaned_email, "password": password, "email_confirm": True}
+        )
+    except Exception as exc:
+        message = str(exc) or "No se pudo crear el usuario."
+        lowered = message.casefold()
+        if "already" in lowered or "registered" in lowered or "exists" in lowered:
+            raise ValueError(
+                f"El correo {cleaned_email} ya está registrado en Supabase Auth."
+            ) from exc
+        raise ValueError(f"No se pudo crear el usuario en Supabase Auth: {message}") from exc
+
+    user = getattr(response, "user", None) or (response if isinstance(response, dict) else {}).get("user")
+    user_id = _read_attr(user, "id")
+    if not user_id:
+        raise ValueError("Supabase Auth no devolvió identificador de usuario.")
+
+    return create_user_profile(cleaned_email, role_norm, user_id=str(user_id))
+
+
+def admin_delete_user(user_id: str) -> bool:
+    """Revoca Auth en Supabase (si aplica) y elimina perfil; conserva FinOps y expedientes."""
+    uid = (user_id or "").strip()
+    if not uid:
+        raise ValueError("user_id obligatorio para borrar usuario.")
+
+    with SessionLocal() as session:
+        profile = session.get(UserProfile, uid)
+        if profile is None:
+            return False
+        _guard_last_master(session, profile, deleting=True)
+        session.expunge(profile)
+
+    if not uid.startswith("pending:"):
+        client = get_admin_auth_client()
+        try:
+            client.auth.admin.delete_user(uid)
+        except Exception as exc:
+            message = str(exc) or "Error desconocido"
+            raise ValueError(f"No se pudo eliminar el usuario en Supabase Auth: {message}") from exc
+
+    return delete_user_profile(uid)
 
 
 def _read_attr(source: Any, name: str) -> Any:
