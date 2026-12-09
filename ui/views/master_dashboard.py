@@ -35,8 +35,10 @@ _CH_INK = "text-[#141413]"
 _CH_MUTED = "text-[#625E57]"
 
 _USER_ROW_GRID = (
-    "w-full grid grid-cols-1 xl:grid-cols-8 gap-3 items-center py-3 "
-    f"border-b {_CH_RULE}"
+    "w-full grid gap-3 items-center py-3 "
+    f"border-b {_CH_RULE} "
+    "grid-cols-1 "
+    "xl:[grid-template-columns:minmax(180px,1.5fr)_92px_148px_96px_120px_128px_minmax(560px,2.6fr)]"
 )
 _MASTER_ROW_GRID = (
     "w-full grid grid-cols-1 lg:grid-cols-8 gap-2 items-center py-2 "
@@ -481,7 +483,7 @@ def build_master_dashboard_view() -> None:
 
         # —— 4. Gobierno de usuarios ——
         ui.html("<span class='micro-coord mt-4'>GOBIERNO REAL DE USUARIOS</span>")
-        with ui.card().classes(f"{_CH_CARD} p-5 md:p-6 gap-5"):
+        with ui.card().classes(f"{_CH_CARD} p-5 md:p-6 gap-5 overflow-x-auto"):
             ui.html("<span class='micro-coord'>ALTA EN SUPABASE AUTH</span>")
             with ui.row().classes("w-full gap-4 flex-wrap items-end pb-4 border-b border-[#e3dec3]"):
                 new_user_email = ui.input(label="Email", placeholder="curator@ch.archive").classes(
@@ -531,7 +533,6 @@ def build_master_dashboard_view() -> None:
                     ui.label("EXPEDIENTES")
                     ui.label("TIEMPO ACUM. (s)")
                     ui.label("GASTO REAL ($)")
-                    ui.label("CAMBIAR ROL / GUARDAR")
                     ui.label("ACCIONES")
 
                 if not profiles:
@@ -563,35 +564,33 @@ def build_master_dashboard_view() -> None:
                         ui.label(f"{float(time_s):.2f}").classes("micro-coord font-mono")
                         ui.label(cost_display).classes("micro-coord font-mono")
 
-                        role_select = ui.select(
-                            _USER_ROLE_OPTIONS,
-                            value=current_role,
-                            label="Rol",
-                        ).props("dense outlined").classes("min-w-[120px]")
+                        with ui.row().classes("items-center gap-2 flex-nowrap min-w-[540px]"):
+                            role_select = ui.select(
+                                _USER_ROLE_OPTIONS,
+                                value=current_role,
+                                label="Rol",
+                            ).props("dense outlined").classes("w-[132px] shrink-0")
 
-                        async def save_role(
-                            user_id: str = uid,
-                            role_widget=role_select,
-                            prev_role: str = current_role,
-                        ) -> None:
-                            new_role = (role_widget.value or "").strip().lower()
-                            if not new_role:
-                                ui.notify("Seleccione un rol", type="warning")
-                                return
-                            if new_role == prev_role:
-                                ui.notify("El rol ya está aplicado", type="info")
-                                return
-                            try:
-                                await run.io_bound(update_user_role, user_id, new_role)
-                                ui.notify(f"Rol guardado: {new_role.upper()}", type="positive")
-                                user_governance.refresh()
-                            except ValueError as exc:
-                                ui.notify(str(exc), type="negative")
-                            except Exception as exc:
-                                ui.notify(f"Error al guardar rol: {exc}", type="negative")
-
-                        with ui.column().classes("gap-2"):
-                            editorial_button("GUARDAR", on_click=save_role, small=True)
+                            async def save_role(
+                                user_id: str = uid,
+                                role_widget=role_select,
+                                prev_role: str = current_role,
+                            ) -> None:
+                                new_role = (role_widget.value or "").strip().lower()
+                                if not new_role:
+                                    ui.notify("Seleccione un rol", type="warning")
+                                    return
+                                if new_role == prev_role:
+                                    ui.notify("El rol ya está aplicado", type="info")
+                                    return
+                                try:
+                                    await run.io_bound(update_user_role, user_id, new_role)
+                                    ui.notify(f"Rol guardado: {new_role.upper()}", type="positive")
+                                    user_governance.refresh()
+                                except ValueError as exc:
+                                    ui.notify(str(exc), type="negative")
+                                except Exception as exc:
+                                    ui.notify(f"Error al guardar rol: {exc}", type="negative")
 
                             def filter_by_user(user_email: str = email) -> None:
                                 filter_state["selected_user"] = user_email
@@ -603,8 +602,6 @@ def build_master_dashboard_view() -> None:
                                     type="info",
                                 )
                                 operations_console.refresh()
-
-                            editorial_button("VER CASOS", on_click=filter_by_user, small=True)
 
                             def open_delete_dialog(
                                 user_id: str = uid,
@@ -619,6 +616,8 @@ def build_master_dashboard_view() -> None:
                                 )
                                 delete_user_dialog.open()
 
+                            editorial_button("GUARDAR", on_click=save_role, small=True)
+                            editorial_button("VER CASOS", on_click=filter_by_user, small=True)
                             editorial_button("BORRAR", on_click=open_delete_dialog, small=True)
 
             user_governance()
