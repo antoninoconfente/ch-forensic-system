@@ -1959,6 +1959,226 @@ def _finops_resolved_user_email(rows: list[FinOpsMetric]) -> str:
     return "—"
 
 
+def _case_display_title(case: Case | None) -> str:
+    if case is None:
+        return "—"
+    title = (case.custom_title or "").strip()
+    if title:
+        return title
+    return _truncate_finops_text(case.object_description or case.intake_notes or "", 80) or "—"
+
+
+def _case_object_summary(case: Case | None) -> str:
+    if case is None:
+        return ""
+    return _truncate_finops_text(
+        case.object_description or case.custom_title or case.intake_notes or "",
+        160,
+    )
+
+
+def _truncate_finops_text(value: str | None, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _trail_blob_to_text(blob) -> str:
+    if blob is None:
+        return ""
+    if isinstance(blob, str):
+        return blob
+    if isinstance(blob, list):
+        parts: list[str] = []
+        for item in blob:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                parts.append(" ".join(str(v) for v in item.values() if v is not None))
+        return "\n".join(parts)
+    if isinstance(blob, dict):
+        return " ".join(str(v) for v in blob.values() if v is not None)
+    return str(blob)
+
+
+def _explicit_dossier_cost_usd(meta: dict) -> float | None:
+    """Solo un coste numérico ya persistido. No se infiere de texto libre."""
+    if not isinstance(meta, dict):
+        return None
+    for key in ("cost_usd", "finops_cost_usd", "total_cost_usd"):
+        raw = meta.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return round(float(raw), 6)
+    return None
+
+
+def _extract_legacy_user_email(case: Case, meta: dict) -> str | None:
+    import re
+
+    labeled = re.compile(r"user_email\s*[:=]\s*([^\s,;<>]+@[^\s,;<>]+)", re.IGNORECASE)
+    candidates: list[str] = []
+    if isinstance(meta, dict):
+        for key in ("user_email", "email"):
+            value = meta.get(key)
+            if isinstance(value, str) and "@" in value:
+                candidates.append(value)
+        for nested_key in (
+            "forensic_report",
+            "market_valuation_report",
+            "logistics_arbitrage_report",
+        ):
+            nested = meta.get(nested_key)
+            if isinstance(nested, dict):
+                for key in ("user_email", "email"):
+                    value = nested.get(key)
+                    if isinstance(value, str) and "@" in value:
+                        candidates.append(value)
+        for trail_key in (
+            "global_audit_trail",
+            "master_global_audit_trail",
+            "resolved_audit_trail",
+        ):
+            match = labeled.search(_trail_blob_to_text(meta.get(trail_key)))
+            if match:
+                candidates.append(match.group(1))
+    for field in (getattr(case, "intake_notes", None), getattr(case, "context_notes", None)):
+        match = labeled.search(str(field or ""))
+        if match:
+            candidates.append(match.group(1))
+    if not candidates:
+        return None
+    mail = _normalize_profile_email(candidates[0].strip(".,;"))
+    return mail or None
+
+
+def _legacy_summary_from_case(case: Case) -> dict:
+    meta: dict = {}
+    try:
+        loaded = _expedient_metadata_from_case(case)
+        if isinstance(loaded, dict):
+            meta = loaded
+        records = sorted(getattr(case, "gemology_records", None) or [], key=lambda row: row.id or 0)
+        raw = records[0].raw_json if records else None
+        dossier = raw.get("_dossier") if isinstance(raw, dict) else None
+        if isinstance(dossier, dict):
+            for key in (
+                "user_email",
+                "email",
+                "cost_usd",
+                "finops_cost_usd",
+                "total_cost_usd",
+            ):
+                if key in dossier and key not in meta:
+                    meta[key] = dossier.get(key)
+    except Exception as exc:
+        print(f"[FINOPS] Metadatos legacy omitidos ({getattr(case, 'id', '')}): {exc}", flush=True)
+        meta = {}
+    email = "—"
+    recovered_cost = 0.0
+    try:
+        found = _extract_legacy_user_email(case, meta)
+        if found:
+            email = found
+        explicit = _explicit_dossier_cost_usd(meta)
+        if explicit is not None:
+            recovered_cost = explicit
+    except Exception as exc:
+        print(f"[FINOPS] Lectura legacy parcial ({getattr(case, 'id', '')}): {exc}", flush=True)
+    created = case.created_at.isoformat() if getattr(case, "created_at", None) else None
+    return {
+        "case_id": case.id,
+        "user_email": email,
+        "started_at": created,
+        "last_event_at": created,
+        "total_time_ms": 0,
+        "total_time_s": 0.0,
+        "total_cost_usd": recovered_cost,
+        "total_cost_usd_formatted": _format_finops_cost_usd(recovered_cost),
+        "events_count": 0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "credits_used": 0,
+        "steps": [],
+        "is_legacy": True,
+        "telemetry_status": "LEGACY_SIN_TELEMETRIA",
+        "legacy_label": "Expediente histórico sin telemetría cronometrada",
+        "case_title": _case_display_title(case),
+        "object_summary": _case_object_summary(case),
+    }
+
+
+def _annotate_ledger_summary(summary: dict, case: Case | None) -> dict:
+    summary["is_legacy"] = False
+    summary["telemetry_status"] = "LEDGER"
+    summary["legacy_label"] = ""
+    summary["case_title"] = _case_display_title(case) if case is not None else str(summary.get("case_id") or "—")
+    summary["object_summary"] = _case_object_summary(case)
+    return summary
+
+
+def _case_matches_id_filter(case_id: str, needle: str | None) -> bool:
+    token = (needle or "").strip().casefold()
+    if not token:
+        return True
+    return token in (case_id or "").casefold()
+
+
+def _build_finops_case_summaries(
+    session,
+    *,
+    case_id: str | None = None,
+) -> list[dict]:
+    groups = _load_finops_metrics_grouped(session, case_id_filter=case_id)
+    cases = list(
+        session.scalars(
+            select(Case)
+            .options(selectinload(Case.gemology_records))
+            .order_by(Case.created_at.desc())
+        ).all()
+    )
+    by_id = {(case.id or "").casefold(): case for case in cases if case.id}
+    summaries: list[dict] = []
+    seen: set[str] = set()
+    for key, rows in groups.items():
+        summary = _annotate_ledger_summary(
+            _finops_case_summary_from_rows(key, rows),
+            by_id.get((key or "").casefold()),
+        )
+        summaries.append(summary)
+        if key and key != "SIN-EXPEDIENTE":
+            seen.add(key.casefold())
+    for case in cases:
+        cid = (case.id or "").strip()
+        if not cid or cid.casefold() in seen:
+            continue
+        if not _case_matches_id_filter(cid, case_id):
+            continue
+        try:
+            summaries.append(_legacy_summary_from_case(case))
+        except Exception as exc:
+            print(f"[FINOPS] Expediente legacy omitido ({cid}): {exc}", flush=True)
+    return summaries
+
+
+def _filter_case_summaries(
+    summaries: list[dict],
+    *,
+    user_email: str | None = None,
+) -> list[dict]:
+    if not user_email:
+        return summaries
+    filter_mail = _normalize_profile_email(user_email)
+    if not filter_mail:
+        return summaries
+    return [
+        row
+        for row in summaries
+        if row.get("user_email") not in (None, "", "—")
+        and _normalize_profile_email(str(row.get("user_email"))) == filter_mail
+    ]
+
+
 def _finops_case_summary_from_rows(case_key: str, group_rows: list[FinOpsMetric]) -> dict:
     ordered = sorted(
         group_rows,
@@ -2020,43 +2240,38 @@ def list_finops_case_summaries(
 ) -> list[dict]:
     try:
         with SessionLocal() as session:
-            groups = _load_finops_metrics_grouped(session, case_id_filter=case_id)
-        summaries = [_finops_case_summary_from_rows(key, rows) for key, rows in groups.items()]
-        if user_email:
-            filter_mail = _normalize_profile_email(user_email)
-            summaries = [
-                s
-                for s in summaries
-                if s.get("user_email") != "—"
-                and _normalize_profile_email(str(s.get("user_email"))) == filter_mail
-            ]
-        summaries.sort(key=lambda s: s.get("last_event_at") or "", reverse=True)
+            summaries = _build_finops_case_summaries(session, case_id=case_id)
+        summaries = _filter_case_summaries(summaries, user_email=user_email)
+        summaries.sort(
+            key=lambda row: row.get("last_event_at") or row.get("started_at") or "",
+            reverse=True,
+        )
         return summaries[: max(1, int(limit))]
     except Exception as exc:
         print(f"[FINOPS] list_finops_case_summaries falló: {exc}", flush=True)
         return []
 
 
-def _finops_user_aggregate_from_groups(
-    profile_email: str,
-    groups: dict[str, list[FinOpsMetric]],
-) -> dict:
+def _finops_user_aggregate_from_summaries(profile_email: str, summaries: list[dict]) -> dict:
     mail_norm = _normalize_profile_email(profile_email)
     events = 0
     cost = 0.0
     time_ms = 0
     case_ids: list[str] = []
-    for case_key, group_rows in groups.items():
-        resolved = _finops_resolved_user_email(group_rows)
-        if resolved == "—":
+    for summary in summaries:
+        resolved = str(summary.get("user_email") or "—").strip()
+        if not resolved or resolved == "—":
             continue
         if _normalize_profile_email(resolved) != mail_norm:
             continue
-        events += len(group_rows)
-        cost += sum(float(r.cost_usd or 0.0) for r in group_rows)
-        time_ms += sum(int(r.execution_time_ms or 0) for r in group_rows)
-        if case_key != "SIN-EXPEDIENTE":
+        case_key = str(summary.get("case_id") or "").strip()
+        if case_key and case_key != "SIN-EXPEDIENTE":
             case_ids.append(case_key)
+        if summary.get("is_legacy"):
+            continue
+        events += int(summary.get("events_count") or 0)
+        cost += float(summary.get("total_cost_usd") or 0.0)
+        time_ms += int(summary.get("total_time_ms") or 0)
     case_ids = list(dict.fromkeys(case_ids))
     cost_r = round(cost, 6)
     return {
@@ -2078,10 +2293,10 @@ def list_user_profiles(limit: int = 100) -> list[dict]:
                 .order_by(UserProfile.created_at.desc())
                 .limit(max(1, int(limit)))
             ).all()
-            groups = _load_finops_metrics_grouped(session, case_id_filter=None)
+            summaries = _build_finops_case_summaries(session, case_id=None)
             payload: list[dict] = []
             for profile in profiles:
-                agg = _finops_user_aggregate_from_groups(profile.email, groups)
+                agg = _finops_user_aggregate_from_summaries(profile.email, summaries)
                 payload.append(
                     {
                         "user_id": profile.user_id,
