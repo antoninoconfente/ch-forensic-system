@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from utils.parsers import pending_actionable_requests
+from utils.parsers import parse_dictamen_sections, pending_actionable_requests
 
 WORKFLOW_AWAITING_EXPERT = "AWAITING_EXPERT"
 WORKFLOW_PROCESSING = "PROCESSING"
@@ -40,7 +40,8 @@ def get_expedient_rfi_snapshot(
     """Única lectura de pausa RFI para orquestador y UI."""
     meta = dict(metadata or {})
     text = dictamen_text or str(meta.get("dictamen_text") or "")
-    pending = pending_actionable_requests(meta, text, extra_answers=question_answers)
+    alerts_part, _rest = parse_dictamen_sections(text)
+    pending = pending_actionable_requests(meta, alerts_part, extra_answers=question_answers)
     try:
         from utils.expedient_workflow import market_valuation_is_computed
 

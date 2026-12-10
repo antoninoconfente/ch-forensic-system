@@ -578,6 +578,8 @@ def persist_orchestration_checkpoint(
             "workflow_state",
             "successful_queries",
             "resolved_audit_trail",
+            "lens_visual_context",
+            "lens_analyzed_paths",
         ):
             if key in meta:
                 dossier[key] = meta.get(key)
@@ -662,6 +664,8 @@ def _expedient_metadata_from_case(case: Case | None) -> dict:
         "min_price": dossier.get("min_price"),
         "max_price": dossier.get("max_price"),
         "resolved_audit_trail": dossier.get("resolved_audit_trail") or [],
+        "lens_visual_context": dossier.get("lens_visual_context") or "",
+        "lens_analyzed_paths": dossier.get("lens_analyzed_paths") or [],
     }
 
 

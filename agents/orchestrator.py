@@ -60,9 +60,66 @@ BYPASS_INACTIVE_AGENTS = True
 
 _DICTAMEN_INTEGRADO_BYPASS_PLACEHOLDER = (
     "## Dictamen integrado (bypass temporal)\n\n"
-    "_Buyer Search y narrativa MoE legada suspendidas por FinOps. "
-    "Peritaje forense y tasación de mercado permanecen activos._\n"
+    "Buyer Search y narrativa MoE legada suspendidas por FinOps. "
+    "Peritaje forense y tasación de mercado permanecen activos.\n"
 )
+
+
+def _image_path_signature(paths: list | None) -> list[str]:
+    """Rutas únicas y ordenadas. Ignora vacíos."""
+    unique = {
+        str(path or "").strip()
+        for path in (paths or [])
+        if str(path or "").strip()
+    }
+    return sorted(unique)
+
+
+def _format_peso_gramos(value) -> str:
+    if value is None or value == "":
+        return "—"
+    if isinstance(value, (int, float)):
+        return f"{value:g} g"
+    text = str(value).strip()
+    return f"{text} g" if text and text.lower() not in {"none", "null", "n/a"} else "—"
+
+
+def _format_dimensions_mm(value) -> str:
+    data = {}
+    if value is None:
+        return "—"
+    if hasattr(value, "model_dump"):
+        data = value.model_dump()
+    elif isinstance(value, dict):
+        data = value
+    else:
+        text = str(value).strip()
+        return text if text and text.lower() not in {"none", "null"} else "—"
+    labels = (
+        ("length", "largo"),
+        ("width", "ancho"),
+        ("height", "alto"),
+        ("diameter", "diámetro"),
+    )
+    parts: list[str] = []
+    for key, label in labels:
+        raw = data.get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, (int, float)):
+            parts.append(f"{label} {raw:g} mm")
+        else:
+            text = str(raw).strip()
+            if text and text.lower() not in {"none", "null"}:
+                parts.append(f"{label} {text} mm")
+    return ", ".join(parts) if parts else "—"
+
+
+def _md_value(value, fallback: str = "—") -> str:
+    text = str(value).strip() if value is not None else ""
+    if not text or text.lower() in {"none", "null", "n/a"}:
+        return fallback
+    return text.replace("|", "/")
 
 
 def _prior_resolved_entries(prior: dict | ForensicReport | None) -> list[ResolvedRequest]:
@@ -385,6 +442,8 @@ def _orchestrator_halt_for_rfi(
         "custom_title": expedient_custom_title,
         "successful_queries": [],
         "expert_evidence": expert_entries,
+        "lens_visual_context": prior_extras.get("lens_visual_context") or "",
+        "lens_analyzed_paths": list(prior_extras.get("lens_analyzed_paths") or []),
         "workflow_state": WORKFLOW_AWAITING_EXPERT,
         "suggested_status": "awaiting_expert",
         "resolved_audit_trail": audit_trail,
@@ -809,26 +868,41 @@ def _append_market_dictamen(dictamen_text: str, report: MarketValuationReport | 
     if marcador_mercado in dictamen_text:
         dictamen_text = dictamen_text.split(marcador_mercado)[0]
 
+    currency = _md_value(getattr(report, "currency", None), "EUR")
+    low = _md_value(getattr(report, "estimated_value_low", None))
+    high = _md_value(getattr(report, "estimated_value_high", None))
+    ceiling = _md_value(getattr(report, "recommended_acquisition_ceiling", None))
+    verdict = _md_value(getattr(report, "investment_verdict", None), "Pendiente de análisis de inversión.")
+    impact = _md_value(getattr(report, "conservation_impact_note", None))
+    demand = _md_value(getattr(report, "demand_trend", None))
+    liquidity = _md_value(getattr(report, "liquidity_speed", None))
+    confidence = getattr(report, "confidence_score", None)
+    confidence_label = f"{confidence}%" if confidence not in (None, "") else "—"
+    rationale = _md_value(getattr(report, "pricing_rationale", None), "Sin justificación adicional.")
     block = f"""
 {marcador_mercado}
 
-**⚖️ Veredicto de Inversión:** 
-{getattr(report, 'investment_verdict', 'Pendiente de análisis de inversión.')}
+### Veredicto de Inversión
 
-### 💶 Métricas Financieras ({report.currency})
+{verdict}
+
+### Métricas financieras ({currency})
+
 | Indicador | Importe | Notas |
 | :--- | :--- | :--- |
-| **Valor de Mercado** | {report.estimated_value_low} - {report.estimated_value_high} | Precio realista estimado en mercado secundario. |
-| **Techo Adquisición**| **{report.recommended_acquisition_ceiling}** | No superar este coste para garantizar margen. |
-| **Impacto Estado** | {getattr(report, 'conservation_impact_note', 'N/A')} | Penalización o plusvalía por estado de conservación. |
+| Valor de Mercado | {low} – {high} | Precio realista estimado en mercado secundario. |
+| Techo de adquisición | {ceiling} | No superar este coste para garantizar margen. |
+| Impacto del estado | {impact} | Penalización o plusvalía por estado de conservación. |
 
-### 🌡️ Termómetro del Mercado
-* **Nivel de Demanda:** {report.demand_trend}
-* **Liquidez estimada:** {getattr(report, 'liquidity_speed', 'N/A')}
-* **Confianza Tasación:** {getattr(report, 'confidence_score', 'N/A')}%
+### Termómetro del Mercado
 
-**📝 Justificación y Análisis de Valor:**
-{report.pricing_rationale}
+- Nivel de demanda: {demand}
+- Liquidez estimada: {liquidity}
+- Confianza de la tasación: {confidence_label}
+
+### Justificación y análisis de valor
+
+{rationale}
 """
     return f"{dictamen_text.rstrip()}\n\n{block}"
 
@@ -844,25 +918,34 @@ def _append_forensic_dictamen(dictamen_text: str, report: ForensicReport) -> str
     # Formatear listas a texto limpio
     materiales = ", ".join(report.primary_materials) if report.primary_materials else "No especificados"
     anomalias = ", ".join(report.anomalies_detected) if report.anomalies_detected else "Ninguna detectada"
+    title = _md_value(getattr(report, "suggested_title", None), "Pieza sin título")
+    category = _md_value(getattr(report, "category_name", None))
+    item_type = _md_value(getattr(report, "item_type", None))
+    purity = _md_value(getattr(report, "purity_or_grade", None))
+    summary = _md_value(getattr(report, "technical_summary", None), "Sin resumen técnico.")
+    serial = "Sí" if getattr(report, "has_factory_serial", False) else "No"
 
     block = f"""
 {marcador_forense}
 
-**{report.suggested_title}**
+### {title}
 
-### 📋 Especificaciones Físicas
+### Especificaciones Físicas
+
 | Característica | Detalle |
 | :--- | :--- |
-| **Categoría / Tipo** | {report.category_name} - {report.item_type} |
-| **Materiales y Ley**  | {materiales} (Pureza: {report.purity_or_grade or 'N/A'}) |
-| **Peso / Medidas**| {report.peso_gramos or 'N/A'} gr / {report.dimensions_mm or 'N/A'} |
-| **Identificación**    | Serie/Ref visible: {'Sí' if report.has_factory_serial else 'No'} |
+| Categoría / tipo | {category} — {item_type} |
+| Materiales y ley | {materiales} (pureza: {purity}) |
+| Peso / medidas | {_format_peso_gramos(report.peso_gramos)} / {_format_dimensions_mm(report.dimensions_mm)} |
+| Identificación | Serie o referencia visible: {serial} |
 
-**⚠️ Estado de Conservación y Anomalías:**
+### Estado de conservación y anomalías
+
 {anomalias}
 
-**📝 Resumen Técnico:**
-{report.technical_summary}
+### Resumen técnico
+
+{summary}
 """
     # Mantener el apéndice de la serie si existe
     block += _forensic_serial_dictamen_appendix(report)
@@ -1100,15 +1183,27 @@ class ExpertCouncilOrchestrator:
 
         _council_log("[CONSEJO 1/3] Agente forense universal · protocolo y peritaje multimodal")
 
-        # 1.5 [NUEVO] Inyección de Inteligencia Visual
-        lens_context = get_visual_context(
-            paths,
-            case_id=case_id,
-            user_email=pipeline_user_email,
-        )
-        if lens_context:
+        current_lens_sig = _image_path_signature(paths)
+        cached_lens_context = str(prior_extras.get("lens_visual_context") or "").strip()
+        cached_lens_paths = prior_extras.get("lens_analyzed_paths") or []
+        cached_sig = set(_image_path_signature(cached_lens_paths if isinstance(cached_lens_paths, list) else []))
+        lens_cache_covers_paths = bool(cached_sig) and set(current_lens_sig).issubset(cached_sig)
+        if prior_forensic_report and lens_cache_covers_paths and (cached_lens_context or cached_sig):
+            lens_context = cached_lens_context
+            _council_log(
+                "[VISIÓN] Caché Google Lens reutilizada (sin fotografías nuevas en reanudación RFI)."
+            )
+        else:
+            lens_context = get_visual_context(
+                paths,
+                case_id=case_id,
+                user_email=pipeline_user_email,
+            )
+            prior_extras["lens_visual_context"] = lens_context or ""
+            prior_extras["lens_analyzed_paths"] = current_lens_sig
+            _council_log("[VISIÓN] Búsqueda inversa ejecutada y guardada en caché del expediente.")
+        if lens_context and lens_context not in context_notes:
             context_notes = f"{lens_context}\n\n{context_notes}"
-            _council_log("[VISIÓN] Búsqueda inversa completada e inyectada al Forense.")
 
         try:
             forensic_report = self.forensic_agent.appraise(
@@ -1324,6 +1419,8 @@ class ExpertCouncilOrchestrator:
         draft_extras.setdefault("resolved_questions", prior_extras.get("resolved_questions") or [])
         if pipeline_user_email:
             draft_extras["user_email"] = pipeline_user_email
+        draft_extras["lens_visual_context"] = prior_extras.get("lens_visual_context") or ""
+        draft_extras["lens_analyzed_paths"] = list(prior_extras.get("lens_analyzed_paths") or [])
         dossier_seed = {
             "forensic_report": forensic_dump or prior_forensic_report or {},
             "market_valuation_report": market_dump or prior_extras.get("market_valuation_report") or {},
@@ -1353,6 +1450,8 @@ class ExpertCouncilOrchestrator:
         }
         if pipeline_user_email:
             pipeline_meta["user_email"] = pipeline_user_email
+        pipeline_meta["lens_visual_context"] = prior_extras.get("lens_visual_context") or ""
+        pipeline_meta["lens_analyzed_paths"] = list(prior_extras.get("lens_analyzed_paths") or [])
         pipeline_meta, draft_extras, banner_projection, rfi_paused, pending_rfi_count = (
             _close_investigation_state(
                 pipeline_meta,

@@ -541,6 +541,14 @@ def _build_autosave_payload(
         or [],
         "global_audit_trail": draft_extras.get("global_audit_trail") or [],
         "expert_evidence": draft_extras.get("expert_evidence") or [],
+        "lens_visual_context": investigation.get("lens_visual_context")
+        or draft_extras.get("lens_visual_context")
+        or "",
+        "lens_analyzed_paths": list(
+            investigation.get("lens_analyzed_paths")
+            or draft_extras.get("lens_analyzed_paths")
+            or []
+        ),
     }
     for key in (
         "market_value_range",
@@ -624,6 +632,8 @@ def _metadata_from_case(case: Case) -> dict:
         "min_price": dossier.get("min_price"),
         "max_price": dossier.get("max_price"),
         "resolved_audit_trail": dossier.get("resolved_audit_trail") or [],
+        "lens_visual_context": dossier.get("lens_visual_context") or "",
+        "lens_analyzed_paths": dossier.get("lens_analyzed_paths") or [],
     }
 
 
@@ -681,6 +691,8 @@ def persist_cloud_case(
         "min_price": meta.get("min_price"),
         "max_price": meta.get("max_price"),
         "resolved_audit_trail": meta.get("resolved_audit_trail") or [],
+        "lens_visual_context": meta.get("lens_visual_context") or "",
+        "lens_analyzed_paths": list(meta.get("lens_analyzed_paths") or []),
     }
     columns = _gemology_columns(gem_block)
     try:
@@ -688,6 +700,10 @@ def persist_cloud_case(
         from utils.resolved_audit_trail import merge_resolved_audit_trail, bootstrap_resolved_audit_trail
 
         prior = get_case_expedient_metadata(case_id) if case_id else {}
+        if not raw_json["_dossier"].get("lens_visual_context"):
+            raw_json["_dossier"]["lens_visual_context"] = prior.get("lens_visual_context") or ""
+        if not raw_json["_dossier"].get("lens_analyzed_paths"):
+            raw_json["_dossier"]["lens_analyzed_paths"] = list(prior.get("lens_analyzed_paths") or [])
         raw_json["_dossier"]["resolved_audit_trail"] = merge_resolved_audit_trail(
             bootstrap_resolved_audit_trail(prior),
             meta.get("resolved_audit_trail"),
@@ -902,6 +918,8 @@ def append_expert_evidence_and_recalculate(
             "question_answers": stored.get("question_answers") or {},
             "resolved_questions": stored.get("resolved_questions") or [],
             "status": stored.get("status"),
+            "lens_visual_context": stored.get("lens_visual_context") or "",
+            "lens_analyzed_paths": stored.get("lens_analyzed_paths") or [],
         },
     )
     notify_ai_errors(investigation.get("ai_connection_errors"))
@@ -911,6 +929,10 @@ def append_expert_evidence_and_recalculate(
 
     stored["dictamen_text"] = updated
     extras = investigation.get("draft_extras") or {}
+    stored["lens_visual_context"] = extras.get("lens_visual_context") or stored.get("lens_visual_context") or ""
+    stored["lens_analyzed_paths"] = list(
+        extras.get("lens_analyzed_paths") or stored.get("lens_analyzed_paths") or []
+    )
     if investigation.get("forensic_report"):
         stored["forensic_report"] = investigation["forensic_report"]
     elif extras.get("forensic_report"):
@@ -1115,6 +1137,8 @@ def commit_ficha_answers(
             "resolved_questions": stored.get("resolved_questions") or [],
             "resolved_audit_trail": stored.get("resolved_audit_trail") or [],
             "status": stored.get("status"),
+            "lens_visual_context": stored.get("lens_visual_context") or "",
+            "lens_analyzed_paths": stored.get("lens_analyzed_paths") or [],
         },
     )
     notify_ai_errors(investigation.get("ai_connection_errors"))
@@ -1123,6 +1147,10 @@ def commit_ficha_answers(
         return updated
     stored["dictamen_text"] = updated
     extras = investigation.get("draft_extras") or {}
+    stored["lens_visual_context"] = extras.get("lens_visual_context") or stored.get("lens_visual_context") or ""
+    stored["lens_analyzed_paths"] = list(
+        extras.get("lens_analyzed_paths") or stored.get("lens_analyzed_paths") or []
+    )
     if investigation.get("forensic_report"):
         stored["forensic_report"] = investigation["forensic_report"]
     elif extras.get("forensic_report"):

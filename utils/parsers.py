@@ -332,7 +332,13 @@ def _extract_true_market_valuation(dictamen: str, metadata: dict = None) -> dict
 def _clean_latex_and_emojis(text: str) -> str:
     if not text:
         return ""
-    cleaned = re.sub(r"[⚠️📌🔬⚖️💎🏛️💰📊🧭🛡️✨⏳⚡💬🔄🎯]", "", text)
+    cleaned = re.sub(
+        r"[⚠️📌🔬⚖️💎🏛️💰📊🧭🛡️✨⏳⚡💬🔄🎯📈🔎📋🌡️📝💶]",
+        "",
+        text,
+    )
+    cleaned = re.sub(r"\*\*[ \t]+", "**", cleaned)
+    cleaned = re.sub(r"[ \t]+\*\*", "**", cleaned)
     cleaned = re.sub(r"\$\$[^\$]+\$\$", "", cleaned)
     cleaned = re.sub(r"\\text\{([^}]*)\}", r"\1", cleaned)
     cleaned = cleaned.replace("\\times", "×").replace("\\approx", "≈").replace("\\cdot", "·")
@@ -360,7 +366,7 @@ def _deduplicate_and_Categorize_dictamen(raw_dictamen: str) -> dict:
 
     top_header_pattern = re.compile(
         r"(?m)^(?:"
-        r"#{1,3}\s+(?:\d+[\.\)]\s+)?(?=[A-ZÁÉÍÓÚÑ0-9])|"
+        r"#{1,3}\s+(?:[^\w\s#]+\s*)?(?:\d+[\.\)]\s+)?(?=[A-ZÁÉÍÓÚÑ0-9])|"
         r"(?:\d+[\.\)]\s+)(?=(?:ALERTAS|IDENTIFICACI[OÓ]N|AN[AÁ]LISIS|COINCIDENCIAS|VERIFICACI[OÓ]N|DICTAMEN|VALORACI[OÓ]N|TASACI[OÓ]N|M[OÓ]DULO\s+DE\s+TASACI[OÓ]N|ESTRATEGIA\s+DE\s+BUYER|BUYER\s+SEARCH|REEVALUACI[OÓ]N))|"
         r"(?:REEVALUACI[OÓ]N\s+DIN[AÁ]MICA|COINCIDENCIAS\s+DE\s+GOOGLE|VERIFICACI[OÓ]N\s+DE\s+AUTENTICIDAD|DICTAMEN\s+PERICIAL\s+FINAL|ESTRATEGIA\s+REFORZADA\s+DE\s+BUYER)"
         r")[^\n]*$"
@@ -384,7 +390,8 @@ def _deduplicate_and_Categorize_dictamen(raw_dictamen: str) -> dict:
 
         if any(k in header_upper for k in (
             "TASACIÓN", "VALORACIÓN", "MERCADO", "BUYER", "COMERCIALIZACIÓN",
-            "REEVALUACIÓN", "COLOCACIÓN", "CANALES", "ARQUETIPOS"
+            "REEVALUACIÓN", "COLOCACIÓN", "CANALES", "ARQUETIPOS",
+            "INTELIGENCIA DE MERCADO", "TERMÓMETRO DEL MERCADO", "VEREDICTO DE INVERSIÓN",
         )):
             in_market_zone = True
             mercado_parts.append(chunk)
@@ -392,7 +399,8 @@ def _deduplicate_and_Categorize_dictamen(raw_dictamen: str) -> dict:
 
         if any(k in header_upper for k in (
             "IDENTIFICACIÓN FORMAL", "COINCIDENCIAS", "VERIFICACIÓN DE AUTENTICIDAD",
-            "DICTAMEN PERICIAL FINAL", "AUTENTICIDAD Y PATRONES"
+            "DICTAMEN PERICIAL FINAL", "AUTENTICIDAD Y PATRONES",
+            "PERITAJE FORENSE", "ESPECIFICACIONES FÍSICAS",
         )):
             in_market_zone = False
             sintesis_parts.append(chunk)
@@ -717,7 +725,11 @@ def pending_actionable_requests(
             continue
         _accept(view)
 
-    if pending:
+    structured_forensic = isinstance(forensic, dict) and bool(forensic) and any(
+        key in forensic
+        for key in ("suggested_title", "technical_summary", "expert_requests", "category_name")
+    )
+    if structured_forensic or pending:
         return pending
 
     for question in extract_questions_from_alerts(alerts_text or ""):
