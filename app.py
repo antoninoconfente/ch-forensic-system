@@ -117,12 +117,8 @@ from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_
 from agents.schemas import expert_request_direct_question
 from utils.rfi_workflow import (
     WORKFLOW_PROCESSING,
-    apply_rfi_pause_to_metadata,
-    case_awaiting_expert,
     clear_rfi_pause_from_metadata,
-    expert_rfi_channel_visible,
-    mesa_auditoria_visible,
-    resolve_rfi_workflow_state,
+    get_expedient_rfi_snapshot,
 )
 from utils.user_notify import notify_ai_error, notify_ai_errors
 from utils.nicegui_lifecycle import (
@@ -146,8 +142,6 @@ from utils.parsers import (
     _answer_text_present,
     _is_substantive_answer,
     executive_findings,
-    parse_dictamen_sections,
-    pending_actionable_requests,
     unanswered_questions,
 )
 
@@ -416,7 +410,7 @@ def _case_archive_state(case_id: str, metadata: dict | None = None) -> tuple[str
     meta = dict(metadata or {})
     if case_id and not meta:
         meta = dict(get_case_view_model(case_id) or cloud_case_metadata(case_id) or {})
-    if case_awaiting_expert(meta):
+    if get_expedient_rfi_snapshot(meta, str(meta.get("dictamen_text") or "")).get("is_paused"):
         return "PAUSA · DATOS DEL PERITO (RFI)", "awaiting"
     if _case_is_draft(case_id):
         return "BORRADOR EN MEMORIA (NO GUARDADO)", "draft"
@@ -562,47 +556,9 @@ def _build_autosave_payload(
             payload[key] = draft_extras.get(key)
     propagate_audit_trail_to_root(payload)
     sync_master_global_audit_trail(payload)
-    from utils.expedient_workflow import apply_expedient_state_transition
-
-    payload = apply_expedient_state_transition(payload, dictamen_text)
-    suggested = (investigation.get("draft_extras") or {}).get("suggested_status") or investigation.get(
-        "suggested_status"
-    )
-    if investigation.get("pipeline_error") or str(
-        investigation.get("workflow_state") or ""
-    ).upper() == "ERROR":
-        payload["status"] = "error"
-        payload["workflow_state"] = "ERROR"
-    elif investigation.get("rfi_paused"):
-        payload["status"] = "awaiting_expert"
-        payload["workflow_state"] = (
-            investigation.get("workflow_state")
-            or draft_extras.get("workflow_state")
-            or "AWAITING_EXPERT"
-        )
-        forensic = dict(payload.get("forensic_report") or {})
-        top_forensic = investigation.get("forensic_report") or draft_extras.get("forensic_report") or {}
-        if isinstance(top_forensic, dict):
-            merged = {**forensic, **top_forensic}
-            reqs = merged.get("expert_requests") or []
-            if not reqs:
-                from agents.schemas import forensic_expert_requests_from_dict
-
-                reqs = forensic_expert_requests_from_dict(top_forensic)
-            merged["expert_requests"] = list(reqs) if isinstance(reqs, list) else []
-            payload["forensic_report"] = merged
-    elif str(suggested or "").lower() == "dictaminado" or str(payload.get("status") or "").lower() == "dictaminado":
-        payload["status"] = "dictaminado"
-        payload["workflow_state"] = (
-            payload.get("workflow_state")
-            or draft_extras.get("workflow_state")
-            or investigation.get("workflow_state")
-            or "COMPLETED"
-        )
-    elif str(payload.get("status") or "").lower() != "dictaminado":
-        payload["status"] = "draft"
-    if draft_extras.get("workflow_state") and not investigation.get("rfi_paused"):
-        payload["workflow_state"] = draft_extras.get("workflow_state")
+    for key in ("status", "workflow_state", "rfi_bypassed"):
+        if investigation.get(key) not in (None, ""):
+            payload[key] = investigation.get(key)
     payload.pop("pending_rfi", None)
     return payload
 
@@ -974,22 +930,15 @@ def append_expert_evidence_and_recalculate(
         stored["global_audit_trail"] = investigation["global_audit_trail"]
     stored["expert_evidence"] = entries
     stored.pop("pending_rfi", None)
-    if investigation.get("rfi_paused"):
-        stored = apply_rfi_pause_to_metadata(stored, forensic_report=stored.get("forensic_report"))
-    elif str(stored.get("status") or "").lower() == "awaiting_expert":
-        stored["status"] = "draft"
-        stored["workflow_state"] = WORKFLOW_PROCESSING
+    for key in ("status", "workflow_state", "rfi_bypassed"):
+        if investigation.get(key) not in (None, ""):
+            stored[key] = investigation.get(key)
     propagate_audit_trail_to_root(stored)
     sync_master_global_audit_trail(stored)
     if extras.get("cad_blueprint"):
         stored.setdefault("cad_blueprint", {}).update(extras["cad_blueprint"])
     if extras.get("domain_taxonomy"):
         stored["domain_taxonomy"] = extras["domain_taxonomy"]
-    from utils.expedient_workflow import apply_expedient_state_transition
-
-    stored = apply_expedient_state_transition(stored, updated)
-    if str(extras.get("suggested_status") or investigation.get("suggested_status") or "").lower() == "dictaminado":
-        stored["status"] = "dictaminado"
     _preserve_draft_status_on_update(stored, case_id)
     if new_locals:
         stored.setdefault("evidence_urls", [])
@@ -1203,17 +1152,10 @@ def commit_ficha_answers(
         stored.get("resolved_audit_trail"),
         investigation.get("resolved_audit_trail") or extras.get("resolved_audit_trail"),
     )
-    from utils.expedient_workflow import apply_expedient_state_transition
-
-    stored = resolve_rfi_workflow_state(
-        stored,
-        dictamen_text=updated,
-        force_paused=bool(investigation.get("rfi_paused")),
-    )
-    stored = apply_expedient_state_transition(stored, updated)
+    for key in ("status", "workflow_state", "rfi_bypassed"):
+        if investigation.get(key) not in (None, ""):
+            stored[key] = investigation.get(key)
     stored.pop("pending_rfi", None)
-    if str(extras.get("suggested_status") or investigation.get("suggested_status") or "").lower() == "dictaminado":
-        stored["status"] = "dictaminado"
     _preserve_draft_status_on_update(stored, case_id)
     if case_id in _DRAFT_CASES:
         stored["local_image_paths"] = list(images)
@@ -1993,7 +1935,12 @@ def index_page():
 
         render_top_bar(f"REF // {case_id}")
 
-        awaiting_rfi = expert_rfi_channel_visible(case_metadata)
+        rfi_snapshot = get_expedient_rfi_snapshot(
+            case_metadata,
+            dictamen_text,
+            ficha.get("question_answers"),
+        )
+        awaiting_rfi = bool(rfi_snapshot.get("is_paused"))
         rfi_processing = bool(state.get("detail_rfi_processing"))
 
         archive_label, archive_variant = _case_archive_state(case_id, case_metadata)
@@ -2143,26 +2090,13 @@ def index_page():
                             ui.html(f"<span class='micro-coord'>IMAGE 0{idx+1}</span>")
                             ui.html(f"<div class='thumb-frame'><img src='{html.escape(w_src)}' alt='IMAGE 0{idx+1}'/></div>")
 
-        det_alerts, _ = parse_dictamen_sections(dictamen_text)
-        pending_actionable = pending_actionable_requests(case_metadata, det_alerts)
-        from utils.resolved_audit_trail import (
-            bootstrap_resolved_audit_trail,
-            resolved_prompt_keys_from_trail,
-        )
-
-        resolved_prompt_keys = resolved_prompt_keys_from_trail(
-            bootstrap_resolved_audit_trail(case_metadata)
-        )
-        pending_actionable = [
-            rec
+        pending_actionable = list(rfi_snapshot.get("pending_requests") or [])
+        pending_q = [
+            expert_request_direct_question(rec)
             for rec in pending_actionable
-            if expert_request_direct_question(rec).casefold() not in resolved_prompt_keys
+            if expert_request_direct_question(rec)
         ]
-        pending_q = [expert_request_direct_question(rec) for rec in pending_actionable if expert_request_direct_question(rec)]
-        rfi_channel_visible = mesa_auditoria_visible(
-            case_metadata,
-            question_answers=ficha.get("question_answers"),
-        )
+        rfi_channel_visible = bool(rfi_snapshot.get("show_audit_desk"))
         categorized = _deduplicate_and_Categorize_dictamen(dictamen_text)
         findings = executive_findings(dictamen_text)
 
@@ -2328,18 +2262,6 @@ def index_page():
                                 if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
                                     return updated
                                 state["last_dictamen"] = updated
-                                stored = get_case_view_model(case_id) or {}
-                                stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
-                                stored = apply_expedient_state_transition(stored, updated)
-                                if case_id in _DRAFT_CASES:
-                                    _DRAFT_CASES[case_id] = stored
-                                elif get_case(case_id):
-                                    _finalize_cloud_case(
-                                        case_id,
-                                        stored,
-                                        updated,
-                                        list(stored.get("evidence_urls") or evidence_paths),
-                                    )
                                 safe_ui_notify(
                                     "Respuestas enviadas y tasación recalculada",
                                     type="positive",
@@ -2366,8 +2288,6 @@ def index_page():
                             ).props("color=primary").classes("w-full mt-4")
 
                             async def _submit_historia_only() -> None:
-                                from utils.expedient_workflow import apply_expedient_state_transition
-
                                 carga_ui = begin_ongoing_notify(
                                     "🧠 Analizando nueva evidencia y recalculando expediente...",
                                 )
@@ -2393,18 +2313,6 @@ def index_page():
                                         safe_ui_notify(str(updated), type="negative")
                                         return
                                     state["last_dictamen"] = updated
-                                    stored = get_case_view_model(case_id) or {}
-                                    stored = resolve_rfi_workflow_state(stored, dictamen_text=updated)
-                                    stored = apply_expedient_state_transition(stored, updated)
-                                    if case_id in _DRAFT_CASES:
-                                        _DRAFT_CASES[case_id] = stored
-                                    elif get_case(case_id):
-                                        _finalize_cloud_case(
-                                            case_id,
-                                            stored,
-                                            updated,
-                                            list(stored.get("evidence_urls") or evidence_paths),
-                                        )
                                     safe_ui_notify(
                                         "Historial actualizado y peritaje recalculado",
                                         type="positive",
@@ -2509,7 +2417,7 @@ def index_page():
                 with ui.row().classes("w-full justify-between items-center pb-3 border-b border-[#141413]"):
                     ui.html("<span class='micro-coord'>VALORACIÓN ECONOMÉTRICA, HIPÓTESIS DE PIEDRAS Y BUYER SEARCH</span>")
 
-                    async def refresh_appraisal():
+                    async def refresh_appraisal(*, force_bypass: bool = False):
                         carga_ui = begin_ongoing_notify(
                             "🧠 Analizando nueva evidencia y recalculando expediente...",
                         )
@@ -2541,10 +2449,32 @@ def index_page():
                                 dictamen_text=dictamen_text,
                                 case_folder=scratch,
                                 legacy_agent=agent,
-                                force_bypass=True,
+                                force_bypass=force_bypass,
                                 user_email=current_email,
                             )
                             notify_ai_errors(result.get("ai_connection_errors"))
+                            if result.get("rfi_paused"):
+                                stored = dict(get_case_view_model(case_id) or payload)
+                                for key in ("status", "workflow_state"):
+                                    if result.get(key) not in (None, ""):
+                                        stored[key] = result.get(key)
+                                if case_id in _DRAFT_CASES:
+                                    _DRAFT_CASES[case_id] = stored
+                                elif get_case(case_id):
+                                    await run.io_bound(
+                                        _finalize_cloud_case,
+                                        case_id,
+                                        stored,
+                                        stored.get("dictamen_text") or dictamen_text,
+                                        evidence_paths,
+                                    )
+                                safe_ui_notify(
+                                    "Hay peticiones RFI pendientes en la Mesa de Auditoría. "
+                                    "La tasación permanece en pausa.",
+                                    type="warning",
+                                    timeout=10000,
+                                )
+                                return
                             updated = result.get("dictamen_text") or ""
                             if updated and not str(updated).startswith("[ERR") and not str(updated).startswith("Error"):
                                 stored = dict(get_case_view_model(case_id) or payload)
@@ -2555,6 +2485,9 @@ def index_page():
                                     stored["master_global_audit_trail"] = result["master_global_audit_trail"]
                                 if result.get("global_audit_trail"):
                                     stored["global_audit_trail"] = result["global_audit_trail"]
+                                for key in ("status", "workflow_state", "rfi_bypassed"):
+                                    if result.get(key) not in (None, ""):
+                                        stored[key] = result.get(key)
                                 propagate_audit_trail_to_root(stored)
                                 sync_master_global_audit_trail(stored)
                                 if result.get("successful_queries"):
@@ -2584,15 +2517,39 @@ def index_page():
                             refresh_ui()
 
                     if can_save_expedient():
-
-                        def _mkt_recalc_placeholder() -> None:
-                            pass
-
                         mkt_recalc_btn = editorial_button(
                             "RECALCULAR TASACIÓN Y BUYERS",
-                            on_click=_mkt_recalc_placeholder,
+                            on_click=lambda: refresh_appraisal(force_bypass=False),
                         )
-                        mkt_recalc_btn.on("click", refresh_appraisal)
+                        if awaiting_rfi:
+                            with ui.dialog() as force_rfi_dialog, ui.card().classes(
+                                "bg-[#F3EFE6] border border-[#141413] rounded-none p-6 gap-4 max-w-lg"
+                            ):
+                                ui.label(
+                                    "Hay peticiones RFI sin resolver. Forzar la tasación "
+                                    "ignora la barrera del perito y deja constancia en la auditoría."
+                                ).classes("text-sm")
+
+                                async def _confirm_force_appraisal() -> None:
+                                    force_rfi_dialog.close()
+                                    await refresh_appraisal(force_bypass=True)
+
+                                with ui.row().classes("w-full justify-end gap-3"):
+                                    editorial_button(
+                                        "CANCELAR",
+                                        on_click=force_rfi_dialog.close,
+                                        small=True,
+                                    )
+                                    editorial_button(
+                                        "CONFIRMAR FORZADO",
+                                        on_click=_confirm_force_appraisal,
+                                        small=True,
+                                    )
+                            editorial_button(
+                                "FORZAR TASACIÓN SIN DATOS DEL PERITO",
+                                on_click=force_rfi_dialog.open,
+                                small=True,
+                            )
 
                 render_detected_gemstones_block(discipline_ctx)
                 ui.markdown(categorized["mercado"]).classes("editorial-reader w-full")

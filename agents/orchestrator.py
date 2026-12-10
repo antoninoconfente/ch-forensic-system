@@ -36,11 +36,13 @@ from agents.rag_interceptor import (
 from utils.rfi_workflow import (
     WORKFLOW_AWAITING_EXPERT,
     WORKFLOW_COMPLETED,
+    WORKFLOW_EN_EVALUACION,
     WORKFLOW_ERROR,
     apply_pipeline_error_to_metadata,
     apply_rfi_pause_to_metadata,
     build_rfi_pause_dictamen,
     build_resolved_requests_context_block,
+    clear_rfi_pause_from_metadata,
 )
 from utils.expert_evidence import (
     build_expert_resolution_prompt_block,
@@ -335,6 +337,8 @@ def _build_fatal_pipeline_response(
         "status": "error",
         "ai_connection_errors": [message],
         "pipeline_error": True,
+        "rfi_paused": False,
+        "pending_rfi_count": 0,
     }
     if partial:
         out.update({k: v for k, v in partial.items() if k not in out})
@@ -439,6 +443,7 @@ def _orchestrator_halt_for_rfi(
         "global_audit_trail": pipeline_meta.get("global_audit_trail"),
         "ai_connection_errors": ai_connection_errors,
         "rfi_paused": True,
+        "pending_rfi_count": len(pending_rfi_requests or []),
         "orchestrator_halt": "RFI",
         "resolved_audit_trail": audit_trail,
     }
@@ -734,6 +739,45 @@ def _inject_header_market_band(dictamen_text: str, report: MarketValuationReport
     return f"{dictamen_text.rstrip()}{line}"
 
 
+def _close_investigation_state(
+    stored: dict,
+    draft_extras: dict,
+    dictamen_text: str,
+    market_dump: dict | None,
+) -> tuple[dict, dict, dict, bool, int]:
+    """Único cierre: transición de expediente y sello COMPLETED si hay tasación válida."""
+    stored = apply_expedient_state_transition(stored, dictamen_text)
+    draft_extras["workflow_state"] = stored.get("workflow_state")
+    if str(stored.get("status") or "").lower() == "dictaminado":
+        draft_extras["suggested_status"] = "dictaminado"
+    projection = _seal_investigation_completion(
+        stored,
+        draft_extras,
+        market_dump=market_dump if isinstance(market_dump, dict) else None,
+    )
+    draft_extras["workflow_state"] = stored.get("workflow_state")
+    pending = pending_actionable_requests(stored, dictamen_text)
+    paused = str(stored.get("workflow_state") or "").upper() == WORKFLOW_AWAITING_EXPERT
+    return stored, draft_extras, projection, paused, len(pending)
+
+
+def _rfi_contract(
+    *,
+    workflow_state: str,
+    status: str,
+    suggested_status: str | None,
+    rfi_paused: bool,
+    pending_rfi_count: int,
+) -> dict:
+    return {
+        "workflow_state": workflow_state,
+        "status": status,
+        "suggested_status": suggested_status,
+        "rfi_paused": bool(rfi_paused),
+        "pending_rfi_count": int(pending_rfi_count or 0),
+    }
+
+
 def _seal_investigation_completion(
     pipeline_meta: dict,
     draft_extras: dict,
@@ -956,6 +1000,13 @@ class ExpertCouncilOrchestrator:
                 "market_valuation_report": None,
                 "logistics_arbitrage_report": None,
                 "draft_extras": {},
+                **_rfi_contract(
+                    workflow_state=WORKFLOW_ERROR,
+                    status="error",
+                    suggested_status="error",
+                    rfi_paused=False,
+                    pending_rfi_count=0,
+                ),
             }
 
         prior_extras = _merge_expedient_metadata(case_id, prior_case_extras)
@@ -1302,14 +1353,13 @@ class ExpertCouncilOrchestrator:
         }
         if pipeline_user_email:
             pipeline_meta["user_email"] = pipeline_user_email
-        pipeline_meta = apply_expedient_state_transition(pipeline_meta, dictamen_text)
-        draft_extras["workflow_state"] = pipeline_meta.get("workflow_state")
-        if str(pipeline_meta.get("status") or "").lower() == "dictaminado":
-            draft_extras["suggested_status"] = "dictaminado"
-        banner_projection = _seal_investigation_completion(
-            pipeline_meta,
-            draft_extras,
-            market_dump=market_dump,
+        pipeline_meta, draft_extras, banner_projection, rfi_paused, pending_rfi_count = (
+            _close_investigation_state(
+                pipeline_meta,
+                draft_extras,
+                dictamen_text,
+                market_dump if isinstance(market_dump, dict) else None,
+            )
         )
 
         if (case_id or "").strip() and forensic_dump:
@@ -1342,6 +1392,13 @@ class ExpertCouncilOrchestrator:
             "global_audit_trail": draft_extras.get("global_audit_trail"),
             "resolved_audit_trail": resolved_audit_trail,
             "ai_connection_errors": ai_connection_errors,
+            **_rfi_contract(
+                workflow_state=str(pipeline_meta.get("workflow_state") or WORKFLOW_EN_EVALUACION),
+                status=str(pipeline_meta.get("status") or "draft"),
+                suggested_status=draft_extras.get("suggested_status"),
+                rfi_paused=rfi_paused,
+                pending_rfi_count=pending_rfi_count,
+            ),
         }
 
     def recalculate_market_and_buyers(
@@ -1363,6 +1420,13 @@ class ExpertCouncilOrchestrator:
             return {
                 "dictamen_text": "[ERR] Agente legado no configurado.",
                 "market_valuation_report": metadata.get("market_valuation_report"),
+                **_rfi_contract(
+                    workflow_state=str((metadata or {}).get("workflow_state") or WORKFLOW_ERROR),
+                    status=str((metadata or {}).get("status") or "error"),
+                    suggested_status="error",
+                    rfi_paused=False,
+                    pending_rfi_count=0,
+                ),
             }
 
         metadata = dict(metadata or {})
@@ -1391,12 +1455,17 @@ class ExpertCouncilOrchestrator:
             return {
                 "dictamen_text": dictamen_text,
                 "market_valuation_report": prior_market or None,
-                "workflow_state": WORKFLOW_AWAITING_EXPERT,
-                "suggested_status": "awaiting_expert",
-                "status": metadata.get("status") or "awaiting_expert",
                 "ai_connection_errors": ai_connection_errors,
-                "rfi_paused": True,
                 "orchestrator_halt": "RFI",
+                "global_audit_trail": metadata.get("global_audit_trail"),
+                "master_global_audit_trail": metadata.get("master_global_audit_trail"),
+                **_rfi_contract(
+                    workflow_state=WORKFLOW_AWAITING_EXPERT,
+                    status="awaiting_expert",
+                    suggested_status="awaiting_expert",
+                    rfi_paused=True,
+                    pending_rfi_count=len(pending_recalc),
+                ),
             }
         elif pending_recalc and (expert_directive or force_bypass):
             motivo = "Evidencia experta detectada" if expert_directive else "Override manual forzado"
@@ -1469,14 +1538,28 @@ class ExpertCouncilOrchestrator:
         sync_master_global_audit_trail(stored)
 
         refreshed_dictamen = updated_dictamen or dictamen_text
-        stored = apply_expedient_state_transition(stored, refreshed_dictamen)
         market_dump_rec = stored.get("market_valuation_report")
         if market_report is not None:
             market_dump_rec = market_report.model_dump()
-        banner_projection = _seal_investigation_completion(
-            stored,
-            stored,
-            market_dump=market_dump_rec if isinstance(market_dump_rec, dict) else None,
+        market_closed = market_report is not None and refreshed_dictamen and not str(
+            refreshed_dictamen
+        ).startswith("[ERR")
+        if force_bypass and market_closed:
+            stored["rfi_bypassed"] = True
+            trail = list(stored.get("global_audit_trail") or [])
+            stamp = "[RFI] Override manual: tasación forzada sin datos pendientes del perito."
+            if stamp not in trail:
+                trail.append(stamp)
+            stored["global_audit_trail"] = trail
+            stored = clear_rfi_pause_from_metadata(stored)
+        draft_for_close = dict(stored)
+        stored, draft_for_close, banner_projection, rfi_paused, pending_rfi_count = (
+            _close_investigation_state(
+                stored,
+                draft_for_close,
+                refreshed_dictamen,
+                market_dump_rec if isinstance(market_dump_rec, dict) else None,
+            )
         )
         if (case_id or "").strip() and stored.get("forensic_report"):
             from database.client import sync_case_embedding_from_expedient
@@ -1489,11 +1572,19 @@ class ExpertCouncilOrchestrator:
         return {
             "dictamen_text": refreshed_dictamen,
             "market_valuation_report": stored.get("market_valuation_report"),
-            "status": stored.get("status"),
-            "workflow_state": stored.get("workflow_state"),
-            "suggested_status": stored.get("status")
-            if str(stored.get("workflow_state") or "").upper() in ("DICTAMINADO", "COMPLETED")
-            else None,
+            **_rfi_contract(
+                workflow_state=str(stored.get("workflow_state") or WORKFLOW_EN_EVALUACION),
+                status=str(stored.get("status") or "draft"),
+                suggested_status=draft_for_close.get("suggested_status")
+                or (
+                    "dictaminado"
+                    if str(stored.get("workflow_state") or "").upper() == WORKFLOW_COMPLETED
+                    else None
+                ),
+                rfi_paused=rfi_paused,
+                pending_rfi_count=pending_rfi_count,
+            ),
+            "rfi_bypassed": bool(stored.get("rfi_bypassed")),
             "market_value_range": banner_projection.get("market_value_range") or stored.get("market_value_range"),
             "market_valuation_low": banner_projection.get("market_valuation_low")
             or stored.get("market_valuation_low"),

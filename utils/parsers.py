@@ -615,14 +615,26 @@ def normalize_actionable_request(item) -> dict | None:
     }
 
 
-def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[dict]:
+def pending_actionable_requests(
+    metadata: dict,
+    alerts_text: str = "",
+    extra_answers: dict | None = None,
+) -> list[dict]:
     """
     Peticiones pendientes del informe forense estructurado (solo user_prompt en UI).
     Si no hay expert_requests JSON, usa extracto legado del dictamen sin internal_reasoning.
+    Deduplica por user_prompt y excluye respuestas ya presentes en el expediente o en extra_answers.
     """
     meta = metadata or {}
     forensic = meta.get("forensic_report") if isinstance(meta.get("forensic_report"), dict) else {}
-    answers = meta.get("question_answers") or {}
+    answers = dict(meta.get("question_answers") or {})
+    if extra_answers:
+        answers.update(dict(extra_answers))
+    answers_by_key = {
+        str(key or "").strip().casefold(): value
+        for key, value in answers.items()
+        if str(key or "").strip()
+    }
 
     # 1. Recolectar de preguntas_resueltas (con casefold para que el match no falle)
     resolved_prompts = {
@@ -639,8 +651,33 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
                 q = e.get("pregunta_original") or e.get("user_prompt") or e.get("question") or ""
                 if str(q).strip():
                     resolved_prompts.add(str(q).strip().casefold())
+    for row in meta.get("resolved_audit_trail") or []:
+        if isinstance(row, dict):
+            q = row.get("pregunta_original") or row.get("user_prompt") or ""
+            if str(q).strip():
+                resolved_prompts.add(str(q).strip().casefold())
 
     pending: list[dict] = []
+    seen_prompts: set[str] = set()
+
+    def _answer_covers(prompt: str) -> bool:
+        key = str(prompt or "").strip().casefold()
+        if not key:
+            return True
+        raw = answers_by_key.get(key, "")
+        return _answer_text_present(raw) or _is_substantive_answer(str(raw or ""))
+
+    def _accept(view: dict | None) -> bool:
+        if not view:
+            return False
+        key = str(view.get("user_prompt") or "").strip().casefold()
+        if not key or key in seen_prompts or key in resolved_prompts:
+            return False
+        if _answer_covers(key):
+            return False
+        seen_prompts.add(key)
+        pending.append(view)
+        return True
 
     from agents.schemas import forensic_expert_requests_from_dict
 
@@ -678,25 +715,17 @@ def pending_actionable_requests(metadata: dict, alerts_text: str = "") -> list[d
                 continue
         if not view:
             continue
-        if str(view["user_prompt"]).strip().casefold() in resolved_prompts:
-            continue
-        prompt_key = view["user_prompt"]
-        if _answer_text_present(answers.get(prompt_key, "")):
-            continue
-        pending.append(view)
+        _accept(view)
 
     if pending:
         return pending
 
     for question in extract_questions_from_alerts(alerts_text or ""):
-        if _is_substantive_answer(answers.get(question, "")):
-            continue
         view = normalize_actionable_request(
             {
                 "user_prompt": question,
                 "request_type": "verificacion_visual",
             }
         )
-        if view:
-            pending.append(view)
+        _accept(view)
     return pending

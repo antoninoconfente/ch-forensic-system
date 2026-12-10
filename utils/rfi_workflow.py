@@ -11,41 +11,89 @@ WORKFLOW_EN_EVALUACION = "EN_EVALUACION"
 WORKFLOW_ERROR = "ERROR"
 
 
+def _has_resolved_rfi_history(meta: dict, question_answers: dict | None = None) -> bool:
+    forensic = meta.get("forensic_report") if isinstance(meta.get("forensic_report"), dict) else {}
+    for row in forensic.get("preguntas_resueltas") or []:
+        if isinstance(row, dict) and str(row.get("pregunta_original") or row.get("respuesta_usuario") or "").strip():
+            return True
+    evidence = meta.get("expert_evidence") or []
+    if isinstance(evidence, list):
+        for entry in evidence:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("text_note") or entry.get("pregunta_original") or entry.get("user_prompt") or "").strip():
+                return True
+            if entry.get("image_paths") or entry.get("evidence_urls"):
+                return True
+    qa = question_answers if question_answers is not None else meta.get("question_answers") or {}
+    if isinstance(qa, dict) and any(str(value or "").strip() for value in qa.values()):
+        return True
+    trail = meta.get("resolved_audit_trail") or []
+    return bool(trail)
+
+
+def get_expedient_rfi_snapshot(
+    metadata: dict,
+    dictamen_text: str = "",
+    question_answers: dict | None = None,
+) -> dict:
+    """Única lectura de pausa RFI para orquestador y UI."""
+    meta = dict(metadata or {})
+    text = dictamen_text or str(meta.get("dictamen_text") or "")
+    pending = pending_actionable_requests(meta, text, extra_answers=question_answers)
+    try:
+        from utils.expedient_workflow import market_valuation_is_computed
+
+        market_ready = market_valuation_is_computed(meta.get("market_valuation_report") or {})
+    except Exception:
+        market_ready = False
+    bypassed = bool(meta.get("rfi_bypassed")) and market_ready
+    is_paused = bool(pending) and not bypassed
+
+    raw = str(meta.get("workflow_state") or "").upper()
+    if raw == "DICTAMINADO":
+        raw = WORKFLOW_COMPLETED
+    status = str(meta.get("status") or "").lower()
+    if is_paused:
+        workflow_state = WORKFLOW_AWAITING_EXPERT
+    elif raw == WORKFLOW_ERROR or status == "error":
+        workflow_state = WORKFLOW_ERROR
+    elif status == "dictaminado" or raw == WORKFLOW_COMPLETED:
+        workflow_state = WORKFLOW_COMPLETED
+    elif raw in (WORKFLOW_PROCESSING, WORKFLOW_EN_EVALUACION, WORKFLOW_ERROR):
+        workflow_state = raw
+    else:
+        workflow_state = WORKFLOW_EN_EVALUACION
+
+    return {
+        "workflow_state": workflow_state,
+        "pending_requests": pending,
+        "pending_count": len(pending),
+        "is_paused": is_paused,
+        "show_audit_desk": bool(pending) or _has_resolved_rfi_history(meta, question_answers),
+    }
+
+
 def unresolved_forensic_requests(metadata: dict | None, *, alerts_text: str = "") -> list[dict]:
     """Peticiones ActionableRequest del forense aún sin respuesta humana."""
-    return pending_actionable_requests(metadata or {}, alerts_text)
+    return get_expedient_rfi_snapshot(metadata or {}, dictamen_text=alerts_text)["pending_requests"]
 
 
 def should_pause_for_forensic_rfi(metadata: dict, *, alerts_text: str = "") -> bool:
-    return bool(unresolved_forensic_requests(metadata, alerts_text=alerts_text))
+    return bool(get_expedient_rfi_snapshot(metadata, dictamen_text=alerts_text)["is_paused"])
 
 
 def case_awaiting_expert(metadata: dict | None) -> bool:
-    """True si hay expert_requests pendientes o el orquestador dejó AWAITING_EXPERT."""
+    """True si el snapshot canónico marca pausa RFI."""
     meta = dict(metadata or {})
-    meta.pop("pending_rfi", None)
-    ws = str(meta.get("workflow_state") or "").upper()
-    st = str(meta.get("status") or "").lower()
-    if ws == WORKFLOW_AWAITING_EXPERT or st == "awaiting_expert":
-        if should_pause_for_forensic_rfi(meta, alerts_text=str(meta.get("dictamen_text") or "")):
-            return True
-        from agents.schemas import forensic_expert_requests_from_dict
-
-        if forensic_expert_requests_from_dict(meta.get("forensic_report") or {}):
-            return True
-    dictamen = str(meta.get("dictamen_text") or "")
-    return should_pause_for_forensic_rfi(meta, alerts_text=dictamen)
+    return bool(
+        get_expedient_rfi_snapshot(meta, dictamen_text=str(meta.get("dictamen_text") or ""))["is_paused"]
+    )
 
 
 def expert_rfi_channel_visible(metadata: dict | None) -> bool:
     """True solo en pausa RFI activa (canal reactivo de dudas en UI)."""
-    meta = dict(metadata or {})
-    ws = str(meta.get("workflow_state") or "").upper()
-    if ws in (WORKFLOW_PROCESSING, WORKFLOW_COMPLETED, WORKFLOW_EN_EVALUACION, WORKFLOW_ERROR, "DICTAMINADO"):
-        return False
-    if str(meta.get("status") or "").lower() in ("dictaminado", "active", "archived", "consolidated"):
-        return False
-    return case_awaiting_expert(meta)
+    return case_awaiting_expert(metadata)
 
 
 def mesa_auditoria_visible(
@@ -53,20 +101,15 @@ def mesa_auditoria_visible(
     *,
     question_answers: dict | None = None,
 ) -> bool:
-    """Mesa de Auditoría: pausa RFI activa o aportes humanos que deben seguir visibles/editables."""
+    """Mesa de Auditoría: misma lectura que show_audit_desk del snapshot."""
     meta = dict(metadata or {})
-    if expert_rfi_channel_visible(meta):
-        return True
-    qa = dict(question_answers if question_answers is not None else meta.get("question_answers") or {})
-    if any(str(v or "").strip() for v in qa.values()):
-        return True
-    from utils.resolved_audit_trail import bootstrap_resolved_audit_trail
-
-    if bootstrap_resolved_audit_trail(meta):
-        return True
-    if unresolved_forensic_requests(meta, alerts_text=str(meta.get("dictamen_text") or "")):
-        return True
-    return False
+    return bool(
+        get_expedient_rfi_snapshot(
+            meta,
+            dictamen_text=str(meta.get("dictamen_text") or ""),
+            question_answers=question_answers,
+        )["show_audit_desk"]
+    )
 
 
 def apply_rfi_pause_to_metadata(metadata: dict, *, forensic_report: dict | None = None) -> dict:
