@@ -14,6 +14,7 @@ from auth.supabase_auth import (
     get_current_role,
     is_master,
     role_display_label,
+    set_auth_flash,
     sign_out,
 )
 from database.client import (
@@ -133,6 +134,7 @@ def build_master_dashboard_view() -> None:
     ui.page_title("Master Control — CH Curiosities Hunter")
 
     if not is_master():
+        set_auth_flash("Tu rol actual no permite Master Control. Se abre el panel principal.")
         ui.navigate.to("/")
         return
 

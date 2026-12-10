@@ -195,6 +195,26 @@ def _guard_last_master(
         raise ValueError("No se puede eliminar o degradar la última cuenta master del sistema.")
 
 
+def find_user_profile(user_id: str | None, email: str | None) -> dict | None:
+    """Localiza un perfil existente. No crea filas. Promueve `pending:` si llega el id real."""
+    uid = (user_id or "").strip()
+    mail = _normalize_profile_email(email or "")
+    if not uid and not mail:
+        return None
+    with SessionLocal() as session:
+        profile = session.get(UserProfile, uid) if uid else None
+        if profile is None and mail:
+            profile = session.scalar(select(UserProfile).where(UserProfile.email == mail))
+        if profile is None:
+            return None
+        if uid and profile.user_id != uid and str(profile.user_id).startswith("pending:"):
+            profile.user_id = uid
+            session.commit()
+            session.refresh(profile)
+        session.expunge(profile)
+        return _profile_to_dict(profile)
+
+
 def get_or_create_user_profile(user_id: str, email: str) -> dict:
     """Perfil de acceso por rol. Primer usuario u ADMIN_EMAIL → admin; resto → analyst por defecto."""
     from datetime import datetime, timezone

@@ -2,7 +2,12 @@
 
 from nicegui import ui
 
-from auth.supabase_auth import is_authenticated, sign_in_with_email, sign_up_with_email
+from auth.supabase_auth import (
+    consume_auth_flash,
+    ensure_authenticated,
+    sign_in_with_email,
+    sign_up_with_email,
+)
 from ui.theme import EDITORIAL_CSS, editorial_button
 
 
@@ -10,9 +15,13 @@ def build_login_page() -> None:
     ui.add_head_html(EDITORIAL_CSS)
     ui.page_title("Acceso — CH Curiosities Hunter")
 
-    if is_authenticated():
+    if ensure_authenticated():
         ui.navigate.to("/")
         return
+
+    flash = consume_auth_flash()
+    if flash:
+        ui.notify(flash, type="warning", position="top", timeout=6000)
 
     mode = {"value": "sign_in"}
 
@@ -91,12 +100,12 @@ def build_login_page() -> None:
                         sign_in_with_email(email_in.value or "", password_in.value or "")
                         ui.notify("Acceso concedido al archivo privado.", type="positive")
                     ui.navigate.to("/")
-                except ValueError as exc:
+                except (ValueError, RuntimeError) as exc:
                     ui.notify(str(exc), type="negative")
                     status.text = str(exc)
                     status.classes(remove="hidden")
                 except Exception as exc:
-                    ui.notify("No se pudo verificar el acceso.", type="negative")
+                    ui.notify(f"No se pudo verificar el acceso: {exc}", type="negative")
                     status.text = str(exc)
                     status.classes(remove="hidden")
 
