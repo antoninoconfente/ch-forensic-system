@@ -78,11 +78,13 @@ from auth.supabase_auth import (
     can_investigate,
     can_manage_lots,
     can_save_expedient,
+    consume_auth_flash,
+    ensure_authenticated,
     get_current_role,
     get_current_user_email,
-    is_authenticated,
     is_master,
     role_display_label,
+    set_auth_flash,
     sign_out,
 )
 from ui.views.master_dashboard import build_master_dashboard_view
@@ -1401,10 +1403,11 @@ def login_page():
 
 @ui.page("/master-control")
 def master_control_page():
-    if not is_authenticated():
+    if not ensure_authenticated():
         ui.navigate.to("/login")
         return
     if not is_master():
+        set_auth_flash("Tu rol actual no permite Master Control. Se abre el panel principal.")
         ui.navigate.to("/")
         return
     build_master_dashboard_view()
@@ -1412,12 +1415,15 @@ def master_control_page():
 
 @ui.page("/")
 def index_page():
-    if not is_authenticated():
+    if not ensure_authenticated():
         ui.navigate.to("/login")
         return
 
     ui.add_head_html(EDITORIAL_CSS)
     ui.page_title("CH Curiosities Hunter")
+    flash = consume_auth_flash()
+    if flash:
+        ui.notify(flash, type="warning", position="top", timeout=6000)
 
     state = {
         "current_view": "main",
