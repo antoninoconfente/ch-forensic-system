@@ -87,6 +87,15 @@ def _fmt_seconds(value: float | int | None) -> str:
         return "0.00 s"
 
 
+def _is_metered_case(item: dict) -> bool:
+    """Telemetría real: al menos un evento del ledger y no marcado como histórico."""
+    return int(item.get("events_count") or 0) > 0 and not bool(item.get("is_legacy"))
+
+
+def _is_legacy_case(item: dict) -> bool:
+    return bool(item.get("is_legacy")) or int(item.get("events_count") or 0) == 0
+
+
 def _render_master_top_navigation(*, on_master_page: bool = True) -> None:
     all_count = len(list_cases() or [])
     session_email = (app.storage.user.get("auth_session") or {}).get("email") or ""
@@ -142,6 +151,7 @@ def build_master_dashboard_view() -> None:
         "selected_user": None,
         "search_case_id": "",
         "selected_case_id": None,
+        "show_legacy": True,
     }
 
     with ui.column().classes(f"w-full min-h-screen px-6 md:px-12 py-10 gap-8 {_CH_BG}"):
@@ -218,10 +228,16 @@ def build_master_dashboard_view() -> None:
                 placeholder="EXP-CH-...",
             ).classes("min-w-[220px] border border-[#141413] font-mono")
 
+            show_legacy_toggle = ui.checkbox(
+                "Mostrar históricos (Legacy)",
+                value=True,
+            ).props("dense").classes("text-xs text-[#625E57]")
+
             def _sync_filters_from_widgets() -> None:
                 picked = user_select.value
                 filter_state["selected_user"] = None if picked in (None, "", "__all__") else str(picked)
                 filter_state["search_case_id"] = (case_search_input.value or "").strip()
+                filter_state["show_legacy"] = bool(show_legacy_toggle.value)
 
             def _apply_filters_and_refresh() -> None:
                 _sync_filters_from_widgets()
@@ -231,8 +247,10 @@ def build_master_dashboard_view() -> None:
                 filter_state["selected_user"] = None
                 filter_state["search_case_id"] = ""
                 filter_state["selected_case_id"] = None
+                filter_state["show_legacy"] = True
                 user_select.value = "__all__"
                 case_search_input.value = ""
+                show_legacy_toggle.value = True
                 operations_console.refresh()
 
             def _refresh_all() -> None:
@@ -246,11 +264,13 @@ def build_master_dashboard_view() -> None:
                     user_select
                 with ui.column().classes("gap-0"):
                     case_search_input
+                show_legacy_toggle.classes("pb-2")
                 editorial_button("LIMPIAR FILTROS", on_click=_clear_filters, small=True)
                 editorial_button("ACTUALIZAR", on_click=_refresh_all, small=True)
 
             user_select.on("update:model-value", lambda _: _apply_filters_and_refresh())
             case_search_input.on("keydown.enter", lambda _: _apply_filters_and_refresh())
+            show_legacy_toggle.on("update:model-value", lambda _: _apply_filters_and_refresh())
 
         @ui.refreshable
         def operations_console():
@@ -261,30 +281,47 @@ def build_master_dashboard_view() -> None:
                 case_id=case_needle,
                 limit=250,
             )
+            if not filter_state.get("show_legacy", True):
+                summaries = [row for row in summaries if _is_metered_case(row)]
             open_alerts = list_system_alerts(status="OPEN", limit=100)
             open_alert_count = len(open_alerts)
 
-            total_cost = round(sum(float(s.get("total_cost_usd") or 0) for s in summaries), 6)
-            total_time_s = sum(float(s.get("total_time_s") or 0) for s in summaries)
-            avg_time_s = (total_time_s / len(summaries)) if summaries else 0.0
-            total_calls = sum(int(s.get("events_count") or 0) for s in summaries)
+            metered = [row for row in summaries if _is_metered_case(row)]
+            legacy_count = sum(1 for row in summaries if _is_legacy_case(row))
+            total_cost = round(
+                sum(float(row.get("total_cost_usd") or 0) for row in metered),
+                6,
+            )
+            total_time_s = sum(float(row.get("total_time_s") or 0) for row in metered)
+            total_calls = sum(int(row.get("events_count") or 0) for row in metered)
+            avg_time_label = _fmt_seconds(total_time_s / len(metered)) if metered else "—"
 
             # —— 1. KPIs ——
             ui.html("<span class='micro-coord mt-2'>INDICADORES GLOBALES (SELECCIÓN ACTUAL)</span>")
             with ui.row().classes("w-full gap-4 flex-wrap"):
                 kpi_specs = [
-                    ("GASTO TOTAL ($ USD)", _fmt_cost_usd(total_cost), "font-mono"),
-                    ("TIEMPO MEDIO / EXPEDIENTE", _fmt_seconds(avg_time_s), "font-mono"),
-                    ("EXPEDIENTES AUDITADOS", str(len(summaries)), "font-mono"),
-                    ("ALERTAS ABIERTAS", str(open_alert_count), "font-mono"),
+                    ("GASTO TOTAL ($ USD)", _fmt_cost_usd(total_cost), "font-mono", ""),
+                    ("TIEMPO MEDIO / EXPEDIENTE", avg_time_label, "font-mono", ""),
+                    (
+                        "EXPEDIENTES AUDITADOS",
+                        str(len(summaries)),
+                        "font-mono",
+                        f"{len(metered)} con telemetría · {legacy_count} legacy",
+                    ),
+                    ("ALERTAS ABIERTAS", str(open_alert_count), "font-mono", ""),
                 ]
-                for label, value, extra in kpi_specs:
+                for label, value, extra, caption in kpi_specs:
                     with ui.card().classes(f"{_CH_CARD} p-4 min-w-[200px] flex-1 gap-1"):
                         ui.html(f"<span class='micro-coord {_CH_MUTED}'>{html.escape(label)}</span>")
                         ui.html(
                             f"<span class='text-xl md:text-2xl {_CH_INK} {extra}'>"
                             f"{html.escape(value)}</span>"
                         )
+                        if caption:
+                            ui.html(
+                                f"<span class='text-[11px] font-sans {_CH_MUTED}'>"
+                                f"{html.escape(caption)}</span>"
+                            )
 
             active_filter_bits: list[str] = []
             if user_mail:
@@ -319,6 +356,7 @@ def build_master_dashboard_view() -> None:
 
                     for summary in summaries:
                         cid = str(summary.get("case_id") or "—")
+                        legacy_row = _is_legacy_case(summary)
 
                         def _open_trace(case_key: str = cid) -> None:
                             filter_state["selected_case_id"] = case_key
@@ -332,16 +370,26 @@ def build_master_dashboard_view() -> None:
                             ui.label(_fmt_dt_short(summary.get("last_event_at"))).classes(
                                 "font-mono text-xs"
                             )
-                            ui.label(str(int(summary.get("events_count") or 0))).classes(
-                                "font-mono"
-                            )
-                            ui.label(f"{float(summary.get('total_time_s') or 0):.2f}").classes(
-                                "font-mono"
-                            )
-                            ui.label(
-                                _fmt_cost_plain(summary.get("total_cost_usd"))
-                            ).classes("font-mono")
-                            editorial_button("VER TRAZA", on_click=_open_trace, small=True)
+                            if legacy_row:
+                                ui.label("0 · LEGACY").classes(
+                                    "font-mono text-[11px] tracking-wide text-[#625E57]"
+                                )
+                                ui.label("—").classes("font-mono text-[#625E57]")
+                                ui.label("—").classes("font-mono text-[#625E57]")
+                                ui.label("SIN TRAZA").classes(
+                                    "micro-coord text-[#625E57]"
+                                ).tooltip("Expediente anterior al ledger FinOps")
+                            else:
+                                ui.label(str(int(summary.get("events_count") or 0))).classes(
+                                    "font-mono"
+                                )
+                                ui.label(f"{float(summary.get('total_time_s') or 0):.2f}").classes(
+                                    "font-mono"
+                                )
+                                ui.label(
+                                    _fmt_cost_plain(summary.get("total_cost_usd"))
+                                ).classes("font-mono")
+                                editorial_button("VER TRAZA", on_click=_open_trace, small=True)
                             ui.label("")
 
                     with ui.row().classes(
@@ -351,8 +399,8 @@ def build_master_dashboard_view() -> None:
                         ui.label("")
                         ui.label("")
                         ui.label(str(total_calls))
-                        ui.label(f"{total_time_s:.2f}")
-                        ui.label(_fmt_cost_plain(total_cost))
+                        ui.label(f"{total_time_s:.2f}" if metered else "—")
+                        ui.label(_fmt_cost_plain(total_cost) if metered else "—")
                         ui.label("")
                         ui.label("")
 
@@ -363,12 +411,14 @@ def build_master_dashboard_view() -> None:
                     (s for s in summaries if str(s.get("case_id")) == str(trace_id)),
                     None,
                 )
-                if trace_summary is None:
+                if trace_summary is None and filter_state.get("show_legacy", True):
                     extra = list_finops_case_summaries(case_id=str(trace_id), limit=5)
                     trace_summary = next(
                         (s for s in extra if str(s.get("case_id")) == str(trace_id)),
                         extra[0] if extra else None,
                     )
+                if trace_summary is not None and _is_legacy_case(trace_summary):
+                    trace_summary = None
 
                 ui.html("<span class='micro-coord mt-8'>TRAZA DETALLADA DEL EXPEDIENTE</span>")
                 with ui.card().classes(f"{_CH_CARD} p-5 gap-4"):
