@@ -7,6 +7,7 @@ from datetime import datetime
 from pydantic import ValidationError
 
 from agents.forensic_appraiser import UniversalForensicAgent
+from agents.handoff import build_forensic_to_market_handoff
 from agents.logistics_arbitrage import LogisticsArbitrageAgent
 from agents.market_analyst import MarketIntelligenceAgent
 from auth.supabase_auth import get_current_user_email
@@ -1152,6 +1153,7 @@ class ExpertCouncilOrchestrator:
 
         expert_entries = normalize_expert_evidence(prior_extras.get("expert_evidence"))
         expert_directive = build_expert_resolution_prompt_block(expert_entries)
+        clean_user_notes = context_notes
         if prior_forensic_report:
             resolved_block = build_resolved_requests_context_block(
                 prior_forensic_report if isinstance(prior_forensic_report, dict) else None,
@@ -1284,15 +1286,21 @@ class ExpertCouncilOrchestrator:
         successful_queries: list[str] = []
 
         try:
+            market_handoff = build_forensic_to_market_handoff(
+                parsed_forensic,
+                expert_entries=expert_entries,
+            )
             market_model = self.market_agent.analyze(
                 parsed_forensic,
                 object_description,
-                context_notes,
+                clean_user_notes,
                 web_context,
                 case_id,
                 prior_market_report=prior_extras.get("market_valuation_report"),
                 expert_resolution_directive=expert_directive,
                 user_email=pipeline_user_email,
+                expert_entries=expert_entries,
+                forensic_handoff=market_handoff,
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)
@@ -1541,8 +1549,7 @@ class ExpertCouncilOrchestrator:
         forensic_raw = metadata.get("forensic_report") or {}
         expert_entries = normalize_expert_evidence(metadata.get("expert_evidence"))
         expert_directive = build_expert_resolution_prompt_block(expert_entries)
-        if expert_directive:
-            context_notes = f"{expert_directive}\n\n{context_notes}"
+        clean_user_notes = context_notes
         ai_connection_errors: list[str] = []
         pending_recalc = pending_actionable_requests(metadata, dictamen_text)
 
@@ -1583,15 +1590,21 @@ class ExpertCouncilOrchestrator:
         successful_queries: list[str] = []
 
         try:
+            market_handoff = build_forensic_to_market_handoff(
+                parsed_forensic or forensic_raw,
+                expert_entries=expert_entries,
+            )
             market_model = self.market_agent.analyze(
                 parsed_forensic,
                 object_description,
-                context_notes,
+                clean_user_notes,
                 web_context,
                 case_id,
                 prior_market_report=prior_market if prior_market else None,
                 expert_resolution_directive=expert_directive,
                 user_email=pipeline_user_email,
+                expert_entries=expert_entries,
+                forensic_handoff=market_handoff,
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)
@@ -1603,9 +1616,11 @@ class ExpertCouncilOrchestrator:
         if market_report is not None and prior_market:
             market_report = merge_market_audit_trail(prior_market, market_report)
 
-        notes_for_legacy = context_notes
+        notes_for_legacy = clean_user_notes
+        if expert_directive:
+            notes_for_legacy = f"{expert_directive}\n\n{notes_for_legacy}"
         if market_report is not None:
-            notes_for_legacy = _merge_market_intelligence_into_notes(context_notes, market_report)
+            notes_for_legacy = _merge_market_intelligence_into_notes(notes_for_legacy, market_report)
         if web_context:
             notes_for_legacy = f"{notes_for_legacy}\n\n[CONTEXTO WEB DE MERCADO]\n{web_context}"
 

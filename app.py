@@ -91,6 +91,12 @@ from ui.views.master_dashboard import build_master_dashboard_view
 from ui.theme import EDITORIAL_CSS, editorial_button, _web_img_src
 from ui.views.login import build_login_page
 from ui.blueprints import _infer_cad_defaults_from_dictamen
+from ui.contract_views import (
+    render_full_dossier_contract,
+    render_market_valuation_contract,
+    render_synthesis_contract,
+    resolve_laboratory_inputs,
+)
 from ui.detail_discipline import (
     mount_admin_xray_dialog,
     xray_audit_visible,
@@ -133,7 +139,6 @@ from utils.nicegui_lifecycle import (
 )
 from utils.markdown_format import renumber_markdown_headers
 from utils.parsers import (
-    _auto_seed_gemology_from_dictamen,
     _choice_options,
     _deduplicate_and_Categorize_dictamen,
     _extract_product_identity_from_dictamen,
@@ -1953,7 +1958,13 @@ def index_page():
             or bool(case_metadata.get("manual_jewelry_mode"))
         )
         if gem_lab_active:
-            seeded_gem = _auto_seed_gemology_from_dictamen(dictamen_text, base_gem)
+            seeded_gem, _ = resolve_laboratory_inputs(
+                case_metadata.get("forensic_report") or {},
+                base_gem,
+                case_metadata.get("cad_blueprint") or {},
+                dictamen_text,
+                lab_active=True,
+            )
         else:
             seeded_gem = base_gem
             if not seeded_gem.get("_user_saved"):
@@ -2190,12 +2201,13 @@ def index_page():
                             "(pestaña II) y pulse «Responder y Recalcular».</p></div>"
                         )
                     ui.html("<span class='micro-coord'>LECTURA PERICIAL — SIN EDICIÓN</span>")
-                    ui.markdown(categorized.get("sintesis") or dictamen_text).classes(
-                        "editorial-reader w-full"
+                    render_synthesis_contract(
+                        case_metadata.get("forensic_report") or {},
+                        case_metadata.get("market_valuation_report") or {},
+                        awaiting_rfi=awaiting_rfi,
+                        fallback_sintesis=categorized.get("sintesis") or dictamen_text,
+                        fallback_mercado=categorized.get("mercado") or "",
                     )
-                    if categorized.get("mercado") and not awaiting_rfi:
-                        ui.html("<span class='micro-coord mt-2'>VALORACIÓN Y COINCIDENCIAS DE MERCADO</span>")
-                        ui.markdown(categorized["mercado"]).classes("editorial-reader w-full")
 
             elif active_tab == "auditoria":
                 with ui.column().classes("w-full gap-8 max-w-4xl"):
@@ -2362,9 +2374,12 @@ def index_page():
                 jewelry_ui_state = {
                     "manual": bool(case_metadata.get("manual_jewelry_mode")),
                 }
-                saved_cad = _infer_cad_defaults_from_dictamen(
-                    dictamen_text,
+                _lab_gem, saved_cad = resolve_laboratory_inputs(
+                    case_metadata.get("forensic_report") or {},
+                    base_gem,
                     case_metadata.get("cad_blueprint") or {},
+                    dictamen_text,
+                    lab_active=True,
                 )
                 cad_status = ui.label("").classes("micro-coord text-[#8c6d28] hidden")
                 cad_payload_holder: dict = {}
@@ -2378,11 +2393,7 @@ def index_page():
                     if not is_active:
                         render_gemology_empty_state()
                         return
-                    active_gem = (
-                        _auto_seed_gemology_from_dictamen(dictamen_text, seeded_gem)
-                        if not seeded_gem.get("_user_saved")
-                        else seeded_gem
-                    )
+                    active_gem = _lab_gem if isinstance(_lab_gem, dict) else seeded_gem
                     with ui.column().classes("w-full gap-5 human-evidence-box"):
                         render_forensic_gemstones_status(discipline_ctx)
                         render_jewelry_cad_laboratory(
@@ -2580,7 +2591,10 @@ def index_page():
                             )
 
                 render_detected_gemstones_block(discipline_ctx)
-                ui.markdown(categorized["mercado"]).classes("editorial-reader w-full")
+                render_market_valuation_contract(
+                    case_metadata.get("market_valuation_report") or {},
+                    fallback_markdown=categorized.get("mercado") or "",
+                )
 
             elif active_tab == "herramientas":
                 arb_report = case_metadata.get("logistics_arbitrage_report") or {}
@@ -2590,7 +2604,12 @@ def index_page():
 
             elif active_tab == "forense":
                 ui.html("<span class='micro-coord'>DOSSIER PERICIAL COMPLETO (SIN DUPLICADOS, LECTURA CONTINUA)</span>")
-                ui.markdown(categorized["forense"]).classes("editorial-reader w-full")
+                render_full_dossier_contract(
+                    case_metadata.get("forensic_report") or {},
+                    case_metadata.get("market_valuation_report") or {},
+                    case_metadata.get("logistics_arbitrage_report") or {},
+                    fallback_markdown=categorized.get("forense") or dictamen_text,
+                )
 
     refresh_ui()
 

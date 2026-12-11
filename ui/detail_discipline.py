@@ -8,6 +8,7 @@ from collections.abc import Callable
 
 from nicegui import ui
 
+from agents.handoff import extract_forensic_domain_fields
 from auth.supabase_auth import is_admin_user
 from src.research.gemology import (
     AUTHORSHIPS,
@@ -103,7 +104,8 @@ def render_forensic_gemstones_status(case_data: dict) -> None:
     if render_detected_gemstones_block(case_data):
         return
     forensic = case_data.get("forensic_report") if isinstance(case_data.get("forensic_report"), dict) else {}
-    if forensic:
+    domain = extract_forensic_domain_fields(forensic)
+    if forensic or domain.get("detected_gemstones") or domain.get("jewelry_details"):
         ui.html(
             "<p class='m-0 text-[11px] text-[#625E57] leading-relaxed'>"
             "Sin gemas secundarias ni pavé contable en el peritaje forense actual.</p>"
@@ -123,7 +125,7 @@ def _format_main_stone_flag(value) -> str:
 def render_detected_gemstones_block(case_data: dict) -> bool:
     """Lista visual de piedras del ForensicReport (detected_gemstones). Devuelve True si se pintó."""
     forensic = case_data.get("forensic_report") if isinstance(case_data.get("forensic_report"), dict) else {}
-    raw = forensic.get("detected_gemstones") or []
+    raw = extract_forensic_domain_fields(forensic).get("detected_gemstones") or []
     items = [g for g in raw if isinstance(g, dict) and str(g.get("gem_type") or "").strip()]
     if not items:
         return False
@@ -804,8 +806,9 @@ def render_jewelry_cad_laboratory(
 
   ctx = case_data or {}
   forensic = ctx.get("forensic_report") if isinstance(ctx.get("forensic_report"), dict) else {}
-  jewelry_meta = forensic.get("jewelry_details") if isinstance(forensic.get("jewelry_details"), dict) else {}
-  detected = [g for g in (forensic.get("detected_gemstones") or []) if isinstance(g, dict)]
+  domain = extract_forensic_domain_fields(forensic)
+  jewelry_meta = domain.get("jewelry_details") if isinstance(domain.get("jewelry_details"), dict) else {}
+  detected = [g for g in (domain.get("detected_gemstones") or []) if isinstance(g, dict)]
   main_stones = [g for g in detected if g.get("is_main_stone")]
   secondary_stones = [g for g in detected if not g.get("is_main_stone")]
 

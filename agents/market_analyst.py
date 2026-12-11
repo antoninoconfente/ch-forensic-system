@@ -28,6 +28,7 @@ from agents.council_prompts import (
     STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE,
     WEB_RAG_QUALITY_DIRECTIVE,
 )
+from agents.handoff import build_forensic_to_market_handoff
 from agents.schemas import ForensicReport, MarketComparable, MarketValuationReport
 from utils.gemini_api import GeminiAPIError, api_metrics_line_from_response, append_api_metrics_lines
 from auth.supabase_auth import get_current_user_email
@@ -149,6 +150,8 @@ class MarketIntelligenceAgent:
         prior_market_report: dict | None = None,
         expert_resolution_directive: str = "",
         user_email: str | None = None,
+        expert_entries: list | None = None,
+        forensic_handoff: dict | None = None,
     ) -> MarketValuationReport | None:
         t0 = time.perf_counter()
         self._tool_calls_count = 0
@@ -166,7 +169,13 @@ class MarketIntelligenceAgent:
         internal_seed: list[MarketComparable] = []
 
         try:
-            query = self._build_rag_query(forensic_report, object_description, context_notes)
+            handoff = forensic_handoff if isinstance(forensic_handoff, dict) and forensic_handoff else (
+                build_forensic_to_market_handoff(
+                    forensic_report,
+                    expert_entries=expert_entries,
+                )
+            )
+            query = self._build_rag_query(handoff, object_description)
             _market_log("[MERCADO] Consultando memoria vectorial de galería (pgvector)…")
             precedents = search_similar_cases(query, limit=3, exclude_case_id=case_id)
             if precedents:
@@ -215,14 +224,11 @@ class MarketIntelligenceAgent:
                     f"- Alto: {prior_market_report.get('estimated_value_high', '—')}\n"
                     f"- Techo adquisición: {prior_market_report.get('recommended_acquisition_ceiling', '—')}\n"
                 )
-            notes_for_prompt = context_notes
-            if (expert_resolution_directive or "").strip():
-                notes_for_prompt = f"{expert_resolution_directive.strip()}\n\n{context_notes}"
             prompt = (
                 f"Caso activo: {case_id}\n"
                 f"Descripción: {object_description}\n"
-                f"Notas: {notes_for_prompt}\n\n"
-                f"Forense:\n{(forensic_report.model_dump_json() if forensic_report else '{}')}\n\n"
+                f"Notas del usuario:\n{context_notes or '—'}\n\n"
+                f"Paquete forense para tasación:\n{json.dumps(handoff, ensure_ascii=False)}\n\n"
                 f"Precedentes internos recuperados (usar solo para razonar; no citar IDs ni similitudes numéricas al usuario):\n"
                 f"{json.dumps(precedents_prompt, ensure_ascii=False, indent=2)}\n\n"
                 f"Contexto mercado web (ya filtrado; no cites buscadores ni traductores):\n"
@@ -388,23 +394,28 @@ class MarketIntelligenceAgent:
         if candidates_count is not None:
             self._finops_tokens_out = int(candidates_count)
 
-    def _build_rag_query(
-        self,
-        forensic_report: ForensicReport | None,
-        object_description: str,
-        context_notes: str,
-    ) -> str:
-        lines = [object_description, context_notes]
-        if forensic_report is not None:
-            lines.extend(
-                [
-                    forensic_report.category_name,
-                    forensic_report.technical_summary,
-                    ", ".join(forensic_report.primary_materials),
-                    forensic_report.purity_or_grade,
-                ]
-            )
-        return "\n".join(part for part in lines if (part or "").strip())
+    def _build_rag_query(self, handoff: dict, object_description: str) -> str:
+        payload = handoff if isinstance(handoff, dict) else {}
+        materials = payload.get("materials") or []
+        if isinstance(materials, list):
+            materials_text = ", ".join(str(item).strip() for item in materials if str(item).strip())
+        else:
+            materials_text = str(materials or "").strip()
+        lines = [
+            str(payload.get("suggested_title") or "").strip() or object_description,
+            str(payload.get("category_name") or "").strip(),
+            str(payload.get("item_type") or "").strip(),
+            materials_text,
+            str(payload.get("purity_or_grade") or "").strip(),
+            str(payload.get("technical_summary") or "").strip(),
+        ]
+        for fact in list(payload.get("resolved_expert_facts") or [])[:4]:
+            if not isinstance(fact, dict):
+                continue
+            answer = str(fact.get("respuesta") or "").strip()
+            if answer:
+                lines.append(answer[:180])
+        return "\n".join(part for part in lines if part)
 
     def _precedents_for_prompt(self, precedents: list[dict]) -> list[dict]:
         rows: list[dict] = []
