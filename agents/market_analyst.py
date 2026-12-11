@@ -177,7 +177,14 @@ class MarketIntelligenceAgent:
             )
             query = self._build_rag_query(handoff, object_description)
             _market_log("[MERCADO] Consultando memoria vectorial de galería (pgvector)…")
-            precedents = search_similar_cases(query, limit=3, exclude_case_id=case_id)
+            precedents = search_similar_cases(
+                query,
+                limit=3,
+                exclude_case_id=case_id,
+                min_similarity=0.72,
+                taxonomy_key=(handoff.get("taxonomy_key") or None),
+                only_completed=True,
+            )
             if precedents:
                 _market_log(f"[MERCADO] {len(precedents)} precedente(s) interno(s) recuperado(s).")
             else:
@@ -249,8 +256,6 @@ class MarketIntelligenceAgent:
                 return self._fallback_report(internal_seed, web_market_context)
 
             report = MarketValuationReport.model_validate(json.loads(_strip_json_fence(raw)))
-            if not report.internal_precedents_used and internal_seed:
-                report = report.model_copy(update={"internal_precedents_used": internal_seed})
             if self._api_metrics_buffer:
                 trail = append_api_metrics_lines(report.global_audit_trail, list(self._api_metrics_buffer))
                 report = report.model_copy(update={"global_audit_trail": trail})
@@ -417,31 +422,66 @@ class MarketIntelligenceAgent:
                 lines.append(answer[:180])
         return "\n".join(part for part in lines if part)
 
+    def _clean_precedent_text(self, raw: str) -> str:
+        text = str(raw or "")
+        text = re.sub(r"[⚠️📌🔬⚖️💎🏛️💰📊🧭🛡️✨⏳⚡💬🔄🎯📈🔎📋🌡️📝💶]", "", text)
+        text = re.sub(r"(?m)^#{1,6}\s*", "", text)
+        text = text.replace("**", "")
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+    def _precedent_text_usable(self, raw: str) -> bool:
+        folded = str(raw or "").strip().casefold()
+        if not folded:
+            return False
+        head = folded[:180]
+        if head.startswith("alertas de excepci") or "alertas de excepci" in head:
+            return False
+        if any(
+            token in folded
+            for token in (
+                "none - none",
+                "none – none",
+                "pendiente - pendiente",
+                "pendiente – pendiente",
+                "sin archivar",
+                "consultar banda en dictamen",
+            )
+        ):
+            return False
+        return bool(self._clean_precedent_text(raw))
+
     def _precedents_for_prompt(self, precedents: list[dict]) -> list[dict]:
         rows: list[dict] = []
         for row in precedents or []:
             summary = (row.get("summary_text") or row.get("dictamen_excerpt") or row.get("title") or "").strip()
-            if not summary:
+            if not self._precedent_text_usable(summary):
                 continue
-            rows.append({"summary": summary[:600]})
+            cleaned = self._clean_precedent_text(summary)
+            if not cleaned:
+                continue
+            rows.append({"summary": cleaned[:600]})
         return rows
 
     def _precedents_to_comparables(self, precedents: list[dict]) -> list[MarketComparable]:
         comparables: list[MarketComparable] = []
         for row in precedents or []:
             summary = (row.get("summary_text") or row.get("dictamen_excerpt") or "").strip()
-            title = (row.get("title") or "Pieza similar en galería CH").strip()
+            title = (row.get("title") or "").strip()
+            if not self._precedent_text_usable(summary) and not self._precedent_text_usable(title):
+                continue
+            cleaned = self._clean_precedent_text(summary)
+            clean_title = self._clean_precedent_text(title) or "Pieza similar en galería CH"
+            if not cleaned:
+                continue
             comparables.append(
                 MarketComparable(
                     source="CH_GALLERY",
-                    title=title,
-                    price_estimate="Consultar banda en dictamen histórico",
-                    similarity_or_relevance=(
-                        "Precedente interno de referencia para esta familia de piezas."
-                        if summary
-                        else "Precedente interno recuperado por proximidad temática."
-                    ),
-                    notes=summary[:500],
+                    title=clean_title,
+                    price_estimate="",
+                    similarity_or_relevance="Precedente interno de la misma familia, con extracto ya saneado.",
+                    notes=cleaned[:500],
                 )
             )
         return comparables

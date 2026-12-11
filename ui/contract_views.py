@@ -96,15 +96,40 @@ def logistics_contract_ready(report: Any) -> bool:
     return bool(routes) or bool(alerts) or bool(data.get("cites_or_restricted_materials"))
 
 
-def _section(label: str) -> None:
-    ui.html(f"<span class='micro-coord'>{html.escape(label)}</span>")
+_CONTAMINATED_PRECEDENT_MARKERS = (
+    "expediente exp-ch-",
+    "none - none",
+    "none – none",
+    "pendiente - pendiente",
+    "pendiente – pendiente",
+    "### 1.",
+    "alertas de excepción",
+    "alertas de excepcion",
+    "sin archivar",
+    "consultar banda en dictamen histórico",
+    "consultar banda en dictamen historico",
+)
+
+
+def _heading(title: str, level: int = 3) -> None:
+    tag = "h2" if int(level) == 2 else "h3"
+    ui.html(f"<{tag}>{html.escape(title)}</{tag}>")
 
 
 def _prose(text: str) -> None:
-    ui.html(
-        "<p class='m-0 text-[#141413] leading-relaxed' "
-        f"style='font-family:Georgia,serif'>{html.escape(text)}</p>"
-    )
+    ui.html(f"<p class='m-0'>{html.escape(text)}</p>")
+
+
+def _editorial_table(headers: list[str], rows: list[list[str]]) -> None:
+    visible = [row for row in rows if any(_text(cell) for cell in row)]
+    if not visible or not headers:
+        return
+    head = "".join(f"<th>{html.escape(header)}</th>" for header in headers)
+    body = ""
+    for row in visible:
+        cells = "".join(f"<td>{html.escape(_text(cell) or '—')}</td>" for cell in row)
+        body += f"<tr>{cells}</tr>"
+    ui.html(f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>")
 
 
 def _spec_table(rows: list[tuple[str, str]]) -> None:
@@ -118,20 +143,25 @@ def _spec_table(rows: list[tuple[str, str]]) -> None:
         "</div>"
         for label, value in visible
     )
-    ui.html(f"<div class='spec-table w-full border border-[#141413]'>{body}</div>")
+    ui.html(f"<div class='spec-table w-full'>{body}</div>")
 
 
 def _bullet_block(title: str, items: list[str], empty: str) -> None:
-    _section(title)
+    _heading(title)
     cleaned = [_text(item) for item in items if _text(item)]
     if not cleaned:
         _prose(empty)
         return
     lis = "".join(f"<li>{html.escape(item)}</li>" for item in cleaned)
-    ui.html(
-        "<ul class='m-0 pl-4 text-[#141413] leading-relaxed' "
-        f"style='font-family:Georgia,serif'>{lis}</ul>"
-    )
+    ui.html(f"<ul class='m-0 pl-4'>{lis}</ul>")
+
+
+def _precedent_is_contaminated(row: dict) -> bool:
+    blob = " ".join(
+        str(row.get(key) or "")
+        for key in ("source", "title", "price_estimate", "similarity_or_relevance", "notes")
+    ).casefold()
+    return any(marker in blob for marker in _CONTAMINATED_PRECEDENT_MARKERS)
 
 
 def _format_peso(value: Any) -> str:
@@ -176,10 +206,9 @@ def _market_numbers(report: dict) -> dict[str, Any]:
 def _render_forensic_block(forensic_report: dict) -> None:
     domain = extract_forensic_domain_fields(forensic_report)
     title = _text(forensic_report.get("suggested_title")) or "Ficha pericial"
-    _section("FICHA PERICIAL")
+    _heading("Ficha pericial", level=2)
     ui.html(
-        "<p class='m-0 text-lg text-[#141413]' "
-        f"style='font-family:Georgia,serif'>{html.escape(title)}</p>"
+        f"<div class='editorial-serif text-xl text-[#141413] leading-snug'>{html.escape(title)}</div>"
     )
     materials = ", ".join(domain.get("materials") or [])
     purity = _text(forensic_report.get("purity_or_grade"))
@@ -199,17 +228,22 @@ def _render_forensic_block(forensic_report: dict) -> None:
     identification = f"Serie o referencia visible: {serial_flag}"
     if serial_raw:
         identification = f"{identification} · {serial_raw}"
-    _spec_table(
+    _heading("Especificaciones físicas")
+    _editorial_table(
+        ["Característica", "Detalle"],
         [
-            ("Categoría / tipo", identity),
-            ("Materiales y ley", materials),
-            ("Peso / medidas", weight_line),
-            ("Identificación", identification),
-        ]
+            ["Categoría / tipo", identity],
+            ["Materiales y ley", materials],
+            ["Peso / medidas", weight_line],
+            ["Identificación", identification],
+        ],
     )
     if serial:
-        _section("DECODIFICACIÓN DE SERIE")
-        _spec_table([(label, _text(serial.get(key))) for key, label in _SERIAL_LABELS])
+        _heading("Decodificación de serie")
+        _editorial_table(
+            ["Parámetro", "Lectura"],
+            [[label, _text(serial.get(key))] for key, label in _SERIAL_LABELS],
+        )
     _bullet_block(
         "SEÑALES DE AUTENTICIDAD",
         list(forensic_report.get("authenticity_signals") or []),
@@ -220,23 +254,50 @@ def _render_forensic_block(forensic_report: dict) -> None:
         list(forensic_report.get("anomalies_detected") or []),
         "Sin anomalías registradas.",
     )
-    _section("RESUMEN TÉCNICO")
+    _heading("Resumen técnico")
     _prose(_text(forensic_report.get("technical_summary")) or "Sin resumen técnico en el contrato.")
 
 
-def _render_comparables(title: str, rows: list) -> None:
+def _render_comparables(title: str, rows: list, *, is_internal: bool = False) -> None:
     items = [row for row in rows if isinstance(row, dict)]
+    if is_internal:
+        items = [row for row in items if not _precedent_is_contaminated(row)]
     if not items:
         return
-    _section(title)
+    _heading(title)
     for row in items:
         source = _text(row.get("source")) or "Fuente no indicada"
         name = _text(row.get("title")) or "Comparable"
-        price = _text(row.get("price_estimate")) or "—"
+        price = _text(row.get("price_estimate"))
         relevance = _text(row.get("similarity_or_relevance"))
         notes = _text(row.get("notes"))
-        detail = " · ".join(part for part in (price, relevance, notes) if part and part != "—")
-        _spec_table([(f"{source} — {name}", detail or price)])
+        if relevance and relevance.casefold() == price.casefold():
+            relevance = ""
+        if notes and notes.casefold() in {price.casefold(), relevance.casefold()}:
+            notes = ""
+        narrative = " ".join(part for part in (relevance, notes) if part)
+        price_html = (
+            f"<span class='text-sm font-semibold text-[#141413] whitespace-nowrap'>{html.escape(price)}</span>"
+            if price
+            else ""
+        )
+        body_html = (
+            f"<p class='m-0 mt-1.5 text-sm text-[#141413]/85 leading-relaxed'>{html.escape(narrative)}</p>"
+            if narrative
+            else ""
+        )
+        ui.html(
+            "<div class='border-b border-[#B8B2A4] py-4'>"
+            "<div class='flex justify-between items-baseline gap-4 flex-wrap'>"
+            "<div>"
+            f"<span class='micro-coord block'>{html.escape(source)}</span>"
+            f"<div class='editorial-serif text-xl text-[#141413] leading-snug'>{html.escape(name)}</div>"
+            "</div>"
+            f"{price_html}"
+            "</div>"
+            f"{body_html}"
+            "</div>"
+        )
 
 
 def _render_market_sections(market_report: dict, *, compact: bool) -> None:
@@ -252,18 +313,26 @@ def _render_market_sections(market_report: dict, *, compact: bool) -> None:
     confidence_label = f"{confidence} %" if confidence not in (None, "") else "—"
     rationale = _text(market_report.get("pricing_rationale")) or "Sin justificación de valor en el contrato."
 
-    _section("VEREDICTO DE INVERSIÓN")
+    _heading("Veredicto de inversión")
     _prose(verdict)
-    _section("MÉTRICAS FINANCIERAS")
-    _spec_table(
+    _heading(f"Métricas financieras ({currency})")
+    _editorial_table(
+        ["Indicador", "Importe", "Notas"],
         [
-            ("Divisa", currency),
-            ("Valor de mercado", band),
-            ("Techo de adquisición", ceiling if ceiling != "—" else ""),
-            ("Impacto de conservación", impact),
-        ]
+            ["Valor de mercado", band, "Precio realista estimado en mercado secundario."],
+            [
+                "Techo de adquisición",
+                ceiling if ceiling != "—" else "",
+                "No superar este coste para garantizar margen.",
+            ],
+            [
+                "Impacto de conservación",
+                impact,
+                "Penalización o plusvalía por estado de conservación.",
+            ],
+        ],
     )
-    _section("TERMÓMETRO DEL MERCADO")
+    _heading("Termómetro del mercado")
     _spec_table(
         [
             ("Nivel de demanda", demand),
@@ -271,20 +340,27 @@ def _render_market_sections(market_report: dict, *, compact: bool) -> None:
             ("Confianza de la tasación", confidence_label),
         ]
     )
-    _section("JUSTIFICACIÓN Y ANÁLISIS DE VALOR")
+    _heading("Justificación y análisis de valor")
     _prose(rationale)
     if compact:
         return
-    _render_comparables("COMPARABLES EXTERNOS DE MERCADO", list(market_report.get("external_comparables") or []))
-    _render_comparables("PRECEDENTES INTERNOS DE GALERÍA", list(market_report.get("internal_precedents_used") or []))
+    _render_comparables(
+        "Comparables externos de mercado",
+        list(market_report.get("external_comparables") or []),
+    )
+    _render_comparables(
+        "Precedentes internos de galería",
+        list(market_report.get("internal_precedents_used") or []),
+        is_internal=True,
+    )
 
 
 def render_market_valuation_contract(market_report: dict, *, fallback_markdown: str = "") -> None:
     report = _as_dict(market_report)
-    if not market_contract_ready(report):
-        ui.markdown(fallback_markdown or "").classes("editorial-reader w-full")
-        return
-    with ui.column().classes("w-full gap-4"):
+    with ui.column().classes("editorial-reader w-full gap-4"):
+        if not market_contract_ready(report):
+            ui.markdown(fallback_markdown or "").classes("w-full")
+            return
         _render_market_sections(report, compact=False)
 
 
@@ -298,16 +374,16 @@ def render_synthesis_contract(
 ) -> None:
     forensic = _as_dict(forensic_report)
     market = _as_dict(market_report)
-    if not forensic_contract_ready(forensic):
-        ui.markdown(fallback_sintesis or "").classes("editorial-reader w-full")
-        if fallback_mercado and not awaiting_rfi:
-            ui.html("<span class='micro-coord mt-2'>VALORACIÓN Y COINCIDENCIAS DE MERCADO</span>")
-            ui.markdown(fallback_mercado).classes("editorial-reader w-full")
-        return
-    with ui.column().classes("w-full gap-5"):
+    with ui.column().classes("editorial-reader w-full gap-5"):
+        if not forensic_contract_ready(forensic):
+            ui.markdown(fallback_sintesis or "").classes("w-full")
+            if fallback_mercado and not awaiting_rfi:
+                _heading("Valoración y coincidencias de mercado")
+                ui.markdown(fallback_mercado).classes("w-full")
+            return
         _render_forensic_block(forensic)
         if not awaiting_rfi and market_contract_ready(market):
-            ui.html("<span class='micro-coord mt-2'>VALORACIÓN DE MERCADO SECUNDARIO</span>")
+            _heading("Valoración de mercado secundario", level=2)
             _render_market_sections(market, compact=True)
 
 
@@ -321,18 +397,18 @@ def render_full_dossier_contract(
     forensic = _as_dict(forensic_report)
     market = _as_dict(market_report)
     logistics = _as_dict(logistics_report)
-    if not forensic_contract_ready(forensic):
-        ui.markdown(fallback_markdown or "").classes("editorial-reader w-full")
-        return
-    with ui.column().classes("w-full gap-8"):
+    with ui.column().classes("editorial-reader w-full gap-8"):
+        if not forensic_contract_ready(forensic):
+            ui.markdown(fallback_markdown or "").classes("w-full")
+            return
         _render_forensic_block(forensic)
         if market_contract_ready(market):
-            ui.html("<span class='micro-coord mt-2'>INTELIGENCIA DE MERCADO</span>")
+            _heading("Inteligencia de mercado", level=2)
             _render_market_sections(market, compact=False)
         if logistics_contract_ready(logistics):
             from ui.detail_discipline import render_logistics_arbitrage_report
 
-            ui.html("<span class='micro-coord mt-2'>LOGÍSTICA Y ARBITRAJE</span>")
+            _heading("Logística y arbitraje", level=2)
             render_logistics_arbitrage_report(logistics, "—")
 
 

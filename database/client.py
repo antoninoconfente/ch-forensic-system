@@ -1753,10 +1753,23 @@ def search_similar_historical_case(
         return None
 
 
+def _taxonomy_family_prefix(taxonomy_key: str | None) -> str:
+    """Familia de `ARTES_DECORATIVAS_PORCELANA` → `ARTES_DECORATIVAS`; `JOYERIA_ANILLO` → `JOYERIA`."""
+    parts = [part for part in normalize_snake_key(taxonomy_key or "").split("_") if part]
+    if len(parts) >= 3:
+        return "_".join(parts[:2])
+    if parts:
+        return parts[0]
+    return ""
+
+
 def search_similar_cases(
     query_text: str,
     limit: int = 3,
     exclude_case_id: str | None = None,
+    min_similarity: float = 0.0,
+    taxonomy_key: str | None = None,
+    only_completed: bool = False,
 ) -> list[dict]:
     """Búsqueda por similitud coseno en memoria vectorial de expedientes."""
     cleaned = (query_text or "").strip()
@@ -1768,12 +1781,18 @@ def search_similar_cases(
 
     q_literal = _vector_literal(query_vector)
     exclude = (exclude_case_id or "").strip() or None
+    family = _taxonomy_family_prefix(taxonomy_key)
+    try:
+        similarity_floor = float(min_similarity or 0.0)
+    except (TypeError, ValueError):
+        similarity_floor = 0.0
     sql = text(
         """
         SELECT
             ce.case_id,
             ce.taxonomy_key,
             ce.summary_text,
+            c.status,
             c.custom_brand,
             c.custom_title,
             c.object_description,
@@ -1782,6 +1801,24 @@ def search_similar_cases(
         FROM case_embeddings ce
         JOIN cases c ON c.id = ce.case_id
         WHERE (:exclude_id IS NULL OR ce.case_id <> :exclude_id)
+          AND (
+                :min_similarity <= 0
+                OR (1 - (ce.embedding <=> CAST(:query_vec AS vector))) >= :min_similarity
+          )
+          AND (
+                CAST(:only_completed AS boolean) IS NOT TRUE
+                OR (
+                    LOWER(COALESCE(c.status, '')) NOT IN ('draft', 'awaiting_expert', 'processing', 'error')
+                    AND NULLIF(BTRIM(COALESCE(c.custom_title, c.object_description, '')), '') IS NOT NULL
+                    AND UPPER(COALESCE(c.custom_title, '')) NOT LIKE '%SIN ARCHIVAR%'
+                    AND UPPER(COALESCE(c.object_description, '')) NOT LIKE '%SIN ARCHIVAR%'
+                )
+          )
+          AND (
+                :family = ''
+                OR ce.taxonomy_key = :family
+                OR strpos(ce.taxonomy_key, :family || '_') = 1
+          )
         ORDER BY ce.embedding <=> CAST(:query_vec AS vector)
         LIMIT :result_limit
         """
@@ -1794,6 +1831,9 @@ def search_similar_cases(
                 {
                     "query_vec": q_literal,
                     "exclude_id": exclude,
+                    "min_similarity": similarity_floor,
+                    "only_completed": bool(only_completed),
+                    "family": family,
                     "result_limit": max(1, int(limit)),
                 },
             ).mappings()
@@ -1804,6 +1844,7 @@ def search_similar_cases(
                     {
                         "case_id": row.get("case_id"),
                         "taxonomy_key": row.get("taxonomy_key"),
+                        "status": row.get("status") or "",
                         "brand": row.get("custom_brand") or "",
                         "title": title or "",
                         "summary_text": row.get("summary_text") or "",
