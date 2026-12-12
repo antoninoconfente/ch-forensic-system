@@ -15,7 +15,7 @@ from google import genai
 from google.genai import types
 from pydantic import ValidationError
 
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from agents.council_prompts import (
     GLOBAL_AUDIT_TRAIL_JSON_HINT,
@@ -102,35 +102,103 @@ def _normalize_url_key(url: str) -> str:
     return urlunsplit((scheme, host, path, parts.query, ""))
 
 
-def _search_live_auction_records_with_urls(query: str) -> tuple[str, list[str]]:
-    """Texto para el LLM y enlaces literales devueltos por Serper."""
+_LOT_PATH_MARKERS = ("/itm/", "/l/", "/listing/", "/lot/", "/product/", "/products/")
+_DIRECTORY_PATH_MARKERS = ("/search", "/category/", "/categories/", "/browse/")
+_SEARCH_QUERY_KEYS = {"q", "query", "s"}
+
+
+def _is_non_lot_directory_url(url: str) -> bool:
+    """True cuando la URL es un directorio, una categoría o un buscador interno."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    parts = urlsplit(raw)
+    host = parts.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = (parts.path or "/").lower()
+    query = (parts.query or "").lower()
+    if "ebay." in host:
+        if path.startswith(("/b/", "/sch/", "/n/", "/e/")) or "_nkw=" in query:
+            return True
+    if host.endswith("etsy.com") and path.startswith(("/search", "/market/", "/c/")):
+        return True
+    if host.endswith("catawiki.com") and path.startswith(("/c/", "/s/", "/a/")):
+        return True
+    if any(marker in path for marker in _DIRECTORY_PATH_MARKERS):
+        return True
+    has_lot_id = any(marker in path for marker in _LOT_PATH_MARKERS)
+    query_keys = {key.lower() for key in parse_qs(parts.query)}
+    if not has_lot_id and query_keys & _SEARCH_QUERY_KEYS:
+        return True
+    return False
+
+
+def _http_thumbnail(url: str) -> str:
+    raw = str(url or "").strip()
+    parts = urlsplit(raw)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        return ""
+    return raw
+
+
+def _search_live_auction_records_structured(
+    query: str,
+) -> tuple[str, list[str], dict[str, str], int]:
+    """Texto para el LLM, enlaces de ficha, miniaturas orgánicas y directorios descartados."""
     _market_log(f"[TOOL CALL] Ejecutando búsqueda de mercado: '{query}'")
     api_key = os.getenv("SERPER_API_KEY")
     if not api_key:
         _market_log("[TOOL CALL ERROR] SERPER_API_KEY no encontrada en variables de entorno.")
-        return "Error: SERPER_API_KEY no encontrada en variables de entorno.", []
+        return "Error: SERPER_API_KEY no encontrada en variables de entorno.", [], {}, 0
 
     try:
         url = "https://google.serper.dev/search"
-        payload = json.dumps({"q": query, "num": 5})
-        headers = {'X-API-KEY': api_key, 'Content-Type': 'application/json'}
+        payload = json.dumps({"q": query, "num": 8})
+        headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
         response = requests.post(url, headers=headers, data=payload, timeout=10)
         data = response.json()
 
-        results = []
+        results: list[str] = []
         links: list[str] = []
-        for item in data.get("organic", [])[:5]:
+        thumbnails: dict[str, str] = {}
+        filtered_count = 0
+        for item in data.get("organic", []):
             link = str(item.get("link") or "").strip()
-            if link:
-                links.append(link)
+            if not link:
+                continue
+            if _is_non_lot_directory_url(link):
+                filtered_count += 1
+                continue
+            if len(links) >= 5:
+                continue
+            links.append(link)
+            thumb = _http_thumbnail(str(item.get("imageUrl") or item.get("thumbnailUrl") or ""))
+            key = _normalize_url_key(link)
+            if thumb and key:
+                thumbnails[key] = thumb
             results.append(f"- {item.get('title')}: {item.get('snippet')} ({item.get('link')})")
 
+        if not results and filtered_count > 0:
+            return (
+                "Solo aparecieron páginas de categoría/directorio (filtradas); "
+                "prueba otra consulta más específica en casas de subastas.",
+                [],
+                thumbnails,
+                filtered_count,
+            )
         if not results:
-            return f"No se encontraron resultados en web para: {query}", []
-        _market_log(f"[TOOL CALL OK] {len(results)} resultados recibidos de Serper.")
-        return "Resultados web:\n" + "\n".join(results), links
-    except Exception as e:
-        return f"Error de conexión en búsqueda web: {e}", []
+            return f"No se encontraron resultados en web para: {query}", [], {}, filtered_count
+        _market_log(f"[TOOL CALL OK] {len(results)} resultados de ficha recibidos de Serper.")
+        return "Resultados web:\n" + "\n".join(results), links, thumbnails, filtered_count
+    except Exception as exc:
+        return f"Error de conexión en búsqueda web: {exc}", [], {}, 0
+
+
+def _search_live_auction_records_with_urls(query: str) -> tuple[str, list[str]]:
+    """Texto para el LLM y enlaces literales devueltos por Serper."""
+    text, links, _thumbnails, _filtered = _search_live_auction_records_structured(query)
+    return text, links
 
 
 _NOBLE_MATERIAL_MARKERS = (
@@ -215,9 +283,16 @@ def search_live_auction_records(query: str) -> str:
 
     REGLA CRÍTICA PARA LA QUERY:
     Debes usar formato estricto de palabras clave de Google, NUNCA lenguaje natural ni preguntas.
-    Usa el nombre exacto de la pieza, la palabra "sold", "precio", y operadores de sitio.
-    EJEMPLO CORRECTO: "Montblanc 149 sold price site:ebay.com"
-    EJEMPLO CORRECTO: "Iittala Ultima Thule vaso precio remate site:catawiki.com"
+    Prioriza casas de subastas y archivos de remates reales.
+    Busca en el idioma de origen de la manufactura cuando corresponda
+    (francés para Limoges, alemán para Meissen, inglés para relojería internacional).
+    EJEMPLO CORRECTO: "Limoges jeu de café vendu site:catawiki.com"
+    EJEMPLO CORRECTO: "Meissen Kaffeeservice Zuschlag site:drouot.com"
+    EJEMPLO CORRECTO: "Montblanc 149 sold site:invaluable.com"
+    EJEMPLO CORRECTO: "Iittala Ultima Thule site:liveauctioneers.com"
+    EJEMPLO CORRECTO: "porcelain coffee set sold site:barnebys.com"
+    site:ebay.com y site:etsy.com son último recurso (Nivel 3, anuncios activos sujetos a descuento de liquidez).
+    Nunca cites páginas de categoría o de búsqueda.
     EJEMPLO INCORRECTO: "¿A cuánto se vendió una pipa Captain Black?"
     """
     text, _links = _search_live_auction_records_with_urls(query)
@@ -245,10 +320,14 @@ class MarketIntelligenceAgent:
         self._executed_queries: list[str] = []
         self._serper_time_ms: int = 0
         self._observed_serper_urls: dict[str, str] = {}
+        self._observed_serper_thumbnails: dict[str, str] = {}
+        self._filtered_directory_urls_count: int = 0
 
     def reset_api_metrics(self) -> None:
         self._api_metrics_buffer = []
         self._observed_serper_urls = {}
+        self._observed_serper_thumbnails = {}
+        self._filtered_directory_urls_count = 0
 
     def drain_api_metrics(self) -> list[str]:
         lines = list(self._api_metrics_buffer or [])
@@ -278,6 +357,8 @@ class MarketIntelligenceAgent:
         self._executed_queries = []
         self._serper_time_ms = 0
         self._observed_serper_urls = {}
+        self._observed_serper_thumbnails = {}
+        self._filtered_directory_urls_count = 0
         resolved_email = (user_email or "").strip() or None
         if not resolved_email and isinstance(prior_market_report, dict):
             resolved_email = (prior_market_report.get("user_email") or "").strip() or None
@@ -538,6 +619,15 @@ class MarketIntelligenceAgent:
     ) -> MarketValuationReport:
         report = self._sanitize_comparable_urls(report)
         report = self._apply_price_type_guards(report)
+        if self._filtered_directory_urls_count > 0:
+            trail = list(report.global_audit_trail or [])
+            filter_line = (
+                "[URL_FILTER] Descartadas "
+                f"{self._filtered_directory_urls_count} URLs de categoría/directorio antes de la tasación."
+            )
+            if filter_line not in trail:
+                trail.append(filter_line)
+            report = report.model_copy(update={"global_audit_trail": trail})
         judged, visual_lines = run_visual_judge(
             list(report.external_comparables or []),
             evidence_image_paths=evidence_image_paths,
@@ -548,6 +638,7 @@ class MarketIntelligenceAgent:
             model_name=self.model_name,
             case_id=case_id,
             user_email=user_email,
+            serper_thumbnails=self._observed_serper_thumbnails,
         )
         trail = list(report.global_audit_trail or [])
         for line in visual_lines:
@@ -660,8 +751,12 @@ class MarketIntelligenceAgent:
                 self._executed_queries.append(q)
             try:
                 t_serper = time.perf_counter()
-                result, links = _search_live_auction_records_with_urls(query)
+                result, links, thumbnails, filtered_count = _search_live_auction_records_structured(query)
                 self._serper_time_ms += int((time.perf_counter() - t_serper) * 1000)
+                self._filtered_directory_urls_count += filtered_count
+                for key, thumb in (thumbnails or {}).items():
+                    if key and thumb:
+                        self._observed_serper_thumbnails[key] = thumb
                 for link in links:
                     self._remember_observed_url(link, overwrite=True)
             except Exception as exc:

@@ -82,14 +82,17 @@ Si el Nivel 1 no tiene datos, baja al Nivel 2. Si el Nivel 2 no tiene datos, baj
   * NIVEL 1 (Patrón Oro): Casas de subastas internacionales (Christie's, Sotheby's, Bonhams, Phillips).
     Si encuentras precios de remate aquí, ancla la tasación base y detén la búsqueda en cascada (no mezcles niveles inferiores salvo como nota comparativa en auditoría).
 
-  * NIVEL 2 (Mercado Secundario Histórico): Plataformas como Catawiki o el histórico de eBay.
+  * NIVEL 2 (Mercado Secundario Histórico — Remates cerrados): solo plataformas con archivo de remates cerrados reales
+    (Catawiki, Drouot, Invaluable, LiveAuctioneers, Barnebys).
     Regla inquebrantable: EXCLUSIVAMENTE puedes usar lotes cuyo estado sea "Vendido", "Rematado" o "Completado".
     Tienes terminantemente prohibido basar la tasación en precios de artículos "activos" o "en venta" en este nivel.
+    eBay no pertenece a este nivel.
 
-  * NIVEL 3 (Mercado Activo - Último Recurso): Precios de lista o anuncios de venta activos (Chrono24, 1stDibs, eBay activos, anticuarios).
-    Si te ves forzado a usar este nivel por falta de histórico, es OBLIGATORIO aplicar un "Descuento de Liquidez" matemático:
-    debes restar entre un 30% y un 40% al precio del anuncio para simular margen de negociación, ilusión del vendedor y comisión de plataforma,
-    calculando así el valor real de realización. Documenta el porcentaje exacto aplicado (ej. -35% sobre precio de lista).
+  * NIVEL 3 (Mercado Activo — Último Recurso): eBay, Etsy, Chrono24, 1stDibs y anticuarios.
+    Google y Serper indexan aquí anuncios activos, no remates cerrados.
+    Si te ves forzado a usar este nivel por falta de histórico, es OBLIGATORIO aplicar un descuento de liquidez del -35 %
+    al precio del anuncio para simular margen de negociación, ilusión del vendedor y comisión de plataforma.
+    Documenta el cálculo EUR antes y después. Nunca cites páginas de categoría o de búsqueda.
 
 AUDITORÍA DE CASCADA EN CAJA NEGRA:
 Es obligatorio documentar en global_audit_trail el recorrido exacto por estos niveles.

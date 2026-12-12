@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import time
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -18,7 +19,14 @@ from database.client import log_finops_metric
 _MAX_CANDIDATES = 5
 _HTML_LIMIT = 64 * 1024
 _THUMB_LIMIT = int(1.5 * 1024 * 1024)
-_USER_AGENT = "Mozilla/5.0 (compatible; CuriositiesHunter/2.3)"
+_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+}
 _META_IMAGE = re.compile(
     r"<meta\b[^>]*(?:property|name)\s*=\s*['\"](?:og:image|twitter:image)['\"][^>]*>",
     re.IGNORECASE,
@@ -66,7 +74,7 @@ def _fetch_og_image(page_url: str) -> str:
             page_url,
             timeout=3.5,
             stream=True,
-            headers={"User-Agent": _USER_AGENT},
+            headers=_BROWSER_HEADERS,
         ) as response:
             if response.status_code >= 400:
                 return ""
@@ -85,12 +93,77 @@ def _fetch_og_image(page_url: str) -> str:
         return ""
 
 
-def resolve_comparable_thumbnails(
+def _fetch_serper_image_fallback(
+    title: str,
+    page_url: str,
+    *,
+    case_id: str | None = None,
+    user_email: str | None = None,
+) -> str:
+    api_key = os.getenv("SERPER_API_KEY")
+    if not api_key:
+        return ""
+    host = urlsplit(str(page_url or "")).netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    query = f"{str(title or '')[:90]} {host}".strip()
+    if not query:
+        return ""
+    started = time.perf_counter()
+    try:
+        response = requests.post(
+            "https://google.serper.dev/images",
+            headers={"X-API-KEY": api_key, "Content-Type": "application/json"},
+            data=json.dumps({"q": query, "num": 3}),
+            timeout=5,
+        )
+        elapsed = int((time.perf_counter() - started) * 1000)
+        try:
+            log_finops_metric(
+                agent_name="TasadorVisual",
+                provider="serper",
+                operation_type="serper_images_fallback",
+                credits_used=1,
+                execution_time_ms=elapsed,
+                case_id=case_id,
+                user_email=user_email,
+            )
+        except Exception:
+            pass
+        payload = response.json()
+        images = payload.get("images") or payload.get("image_results") or []
+        for item in images:
+            if not isinstance(item, dict):
+                continue
+            candidate = str(item.get("imageUrl") or item.get("thumbnailUrl") or "").strip()
+            if _http_url(candidate):
+                return candidate
+    except Exception:
+        return ""
+    return ""
+
+
+def _thumbnail_summary(counts: dict[str, int], total: int) -> str:
+    considered = min(total, _MAX_CANDIDATES)
+    resolved = sum(counts.get(name, 0) for name in ("lens", "serper", "og_image", "serper_images"))
+    return (
+        f"[VISUAL_JUDGE] Miniaturas resueltas: {resolved}/{considered} "
+        f"(lens={counts.get('lens', 0)}, serper={counts.get('serper', 0)}, "
+        f"og_image={counts.get('og_image', 0)}, serper_images={counts.get('serper_images', 0)})"
+    )
+
+
+def resolve_comparable_thumbnails_with_sources(
     comparables: list[MarketComparable],
     lens_visual_matches: list[dict] | None,
     observed_urls: dict[str, str] | None = None,
-) -> list[str]:
-    """Miniatura de Lens si la URL coincide; si no, og:image de los 5 primeros."""
+    serper_thumbnails: dict[str, str] | None = None,
+    *,
+    case_id: str | None = None,
+    user_email: str | None = None,
+    max_serper_image_fallbacks: int = 2,
+) -> tuple[list[str], dict[str, int]]:
+    """Cascada lens → serper orgánico → og:image → Serper Images, con tope de fallbacks."""
     lens_thumbs: dict[str, str] = {}
     for match in lens_visual_matches or []:
         if not isinstance(match, dict):
@@ -100,23 +173,76 @@ def resolve_comparable_thumbnails(
         if key and _http_url(thumb):
             lens_thumbs[key] = thumb
     observed = observed_urls or {}
+    organic = serper_thumbnails or {}
+    counts = {"lens": 0, "serper": 0, "og_image": 0, "serper_images": 0, "none": 0}
+    fallbacks_used = 0
     resolved: list[str] = []
     for index, comp in enumerate(comparables or []):
         if index >= _MAX_CANDIDATES:
             resolved.append("")
             continue
         key = _normalize_url_key(comp.url)
-        if key and key in lens_thumbs:
-            resolved.append(lens_thumbs[key])
-            continue
         canonical = observed.get(key) if key else ""
         canon_key = _normalize_url_key(canonical)
-        if canon_key and canon_key in lens_thumbs:
-            resolved.append(lens_thumbs[canon_key])
-            continue
         page = _http_url(comp.url)
-        resolved.append(_fetch_og_image(page) if page else "")
-    return resolved
+        thumb = ""
+        origin = "none"
+        if key and key in lens_thumbs:
+            thumb, origin = lens_thumbs[key], "lens"
+        elif canon_key and canon_key in lens_thumbs:
+            thumb, origin = lens_thumbs[canon_key], "lens"
+        if not thumb:
+            candidate = ""
+            if key:
+                candidate = str(organic.get(key) or "")
+            if not _http_url(candidate) and canon_key:
+                candidate = str(organic.get(canon_key) or "")
+            if _http_url(candidate):
+                thumb, origin = candidate, "serper"
+        if not thumb and page:
+            found = _fetch_og_image(page)
+            if found:
+                thumb, origin = found, "og_image"
+        if (
+            not thumb
+            and fallbacks_used < max_serper_image_fallbacks
+            and (str(comp.title or "").strip() or page)
+        ):
+            fallbacks_used += 1
+            found = _fetch_serper_image_fallback(
+                comp.title,
+                page or comp.url,
+                case_id=case_id,
+                user_email=user_email,
+            )
+            if found:
+                thumb, origin = found, "serper_images"
+        counts[origin] += 1
+        resolved.append(thumb)
+    return resolved, counts
+
+
+def resolve_comparable_thumbnails(
+    comparables: list[MarketComparable],
+    lens_visual_matches: list[dict] | None,
+    observed_urls: dict[str, str] | None = None,
+    serper_thumbnails: dict[str, str] | None = None,
+    *,
+    case_id: str | None = None,
+    user_email: str | None = None,
+    max_serper_image_fallbacks: int = 2,
+) -> list[str]:
+    """Miniaturas de los comparables. Mantiene el contrato histórico de lista de URLs."""
+    thumbs, _counts = resolve_comparable_thumbnails_with_sources(
+        comparables,
+        lens_visual_matches,
+        observed_urls,
+        serper_thumbnails,
+        case_id=case_id,
+        user_email=user_email,
+        max_serper_image_fallbacks=max_serper_image_fallbacks,
+    )
+    return thumbs
 
 
 def _jpeg_bytes(image: Image.Image, *, max_side: int, quality: int) -> bytes:
@@ -132,7 +258,7 @@ def _jpeg_bytes(image: Image.Image, *, max_side: int, quality: int) -> bytes:
 def _load_resized_jpeg_bytes(source: str, *, max_side: int, quality: int, remote: bool) -> bytes | None:
     try:
         if remote:
-            response = requests.get(source, timeout=3.5, headers={"User-Agent": _USER_AGENT})
+            response = requests.get(source, timeout=3.5, headers=_BROWSER_HEADERS)
             if response.status_code >= 400:
                 return None
             payload = response.content[:_THUMB_LIMIT]
@@ -233,15 +359,25 @@ def run_visual_judge(
     model_name: str,
     case_id: str | None = None,
     user_email: str | None = None,
+    serper_thumbnails: dict[str, str] | None = None,
 ) -> tuple[list[MarketComparable], list[str]]:
     """Una pasada visual. Cualquier fallo deja los comparables en UNVERIFIED."""
     rows = list(comparables or [])
     try:
-        thumbs = resolve_comparable_thumbnails(rows, lens_visual_matches, observed_urls)
+        thumbs, counts = resolve_comparable_thumbnails_with_sources(
+            rows,
+            lens_visual_matches,
+            observed_urls,
+            serper_thumbnails,
+            case_id=case_id,
+            user_email=user_email,
+        )
     except Exception:
         thumbs = [""] * len(rows)
+        counts = {"lens": 0, "serper": 0, "og_image": 0, "serper_images": 0, "none": 0}
     while len(thumbs) < len(rows):
         thumbs.append("")
+    summary = _thumbnail_summary(counts, len(rows))
 
     evidence = ""
     for path in evidence_image_paths or []:
@@ -261,7 +397,7 @@ def run_visual_judge(
     if not main_jpeg or not prepared:
         updated = [_unverified(comp, thumbs[index] if index < len(thumbs) else "") for index, comp in enumerate(rows)]
         reason = "sin foto principal" if not main_jpeg else "sin miniaturas descargadas"
-        return updated, [f"[VISUAL_JUDGE] Sin llamada multimodal ({reason}). Comparables en UNVERIFIED."]
+        return updated, [summary, f"[VISUAL_JUDGE] Sin llamada multimodal ({reason}). Comparables en UNVERIFIED."]
 
     by_index = {index: jpeg for index, jpeg in prepared}
     contents: list = [
@@ -315,7 +451,7 @@ def run_visual_judge(
             _unverified(comp, thumbs[index]) if index in by_index or index < _MAX_CANDIDATES else comp
             for index, comp in enumerate(rows)
         ]
-        return updated, ["[VISUAL_JUDGE] Fallo de red o del modelo. Comparables en UNVERIFIED."]
+        return updated, [summary, "[VISUAL_JUDGE] Fallo de red o del modelo. Comparables en UNVERIFIED."]
 
     mapped: dict[int, dict] = {}
     for item in verdicts:
@@ -346,4 +482,4 @@ def run_visual_judge(
         )
     if not notes:
         notes.append("[VISUAL_JUDGE] Respuesta sin veredictos aplicables. Comparables en UNVERIFIED.")
-    return updated, notes
+    return updated, [summary, *notes]
