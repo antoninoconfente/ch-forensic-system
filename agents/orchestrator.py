@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
 from pydantic import ValidationError
 
@@ -64,6 +65,15 @@ _DICTAMEN_INTEGRADO_BYPASS_PLACEHOLDER = (
     "Buyer Search y narrativa MoE legada suspendidas por FinOps. "
     "Peritaje forense y tasación de mercado permanecen activos.\n"
 )
+
+
+def _collect_case_folder_images(case_folder: str) -> list[str]:
+    folder = Path(str(case_folder or ""))
+    if not folder.is_dir():
+        return []
+    allowed = {".jpg", ".jpeg", ".png", ".webp"}
+    found = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in allowed]
+    return [str(path) for path in sorted(found, key=lambda path: path.name.casefold())]
 
 
 def _image_path_signature(paths: list | None) -> list[str]:
@@ -1308,6 +1318,7 @@ class ExpertCouncilOrchestrator:
                 expert_entries=expert_entries,
                 forensic_handoff=market_handoff,
                 lens_visual_matches=list(prior_extras.get("lens_visual_matches") or []),
+                evidence_image_paths=list(paths or []),
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)
@@ -1615,6 +1626,7 @@ class ExpertCouncilOrchestrator:
                 expert_entries=expert_entries,
                 forensic_handoff=market_handoff,
                 lens_visual_matches=list(metadata.get("lens_visual_matches") or []),
+                evidence_image_paths=_collect_case_folder_images(case_folder),
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)

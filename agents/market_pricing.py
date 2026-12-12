@@ -8,19 +8,8 @@ from agents.schemas import MarketComparable, MarketValuationReport
 
 FX_TO_EUR = {"EUR": 1.0, "USD": 0.92, "GBP": 1.17, "CHF": 1.05}
 
-_OPEN_MARKET_MARKERS = (
-    "ebay.",
-    "etsy.com",
-    "1stdibs.com",
-    "chrono24.",
-    "vinted.",
-    "wallapop.",
-    "todocoleccion.",
-    "chairish.",
-    "pamono.",
-)
-_SOLD_SIGNAL = re.compile(
-    r"\b(sold|vendido|vendida|rematado|rematada|adjudicado|adjudicada|hammer)\b",
+_OPEN_MARKET_RE = re.compile(
+    r"(?<![a-z0-9])(?:ebay|etsy|1stdibs|chrono24|vinted|wallapop|todocoleccion|chairish|pamono)(?![a-z0-9])",
     re.IGNORECASE,
 )
 _NUMBER_TOKEN = re.compile(r"\d{1,3}(?:[.\s]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?")
@@ -38,11 +27,8 @@ def enforce_comparable_price_type(comp: MarketComparable) -> tuple[MarketCompara
     """Reclasifica un remate declarado en un marketplace de anuncios abiertos."""
     if comp.price_type != "sold_auction":
         return comp, None
-    host_blob = f"{comp.url or ''} {comp.source or ''}".casefold()
-    if not any(marker in host_blob for marker in _OPEN_MARKET_MARKERS):
-        return comp, None
-    evidence = f"{comp.title or ''} {comp.notes or ''}"
-    if _SOLD_SIGNAL.search(evidence):
+    host_blob = f"{comp.url or ''} {comp.source or ''}"
+    if not _OPEN_MARKET_RE.search(host_blob):
         return comp, None
     updated = comp.model_copy(update={"price_type": "active_listing"})
     title = (comp.title or comp.url or "comparable").strip()
@@ -146,15 +132,36 @@ def compute_statistical_anchor(
     close_count = 0
     for comp in comparables or []:
         raw_eur = parse_price_to_eur(str(comp.price_estimate or ""))
-        if raw_eur is None:
+        verdict = str(getattr(comp, "visual_verdict", "") or "")
+        completeness = bool(getattr(comp, "visual_completeness_mismatch", False))
+        if raw_eur is None and verdict != "VISUAL_MISMATCH":
             continue
         tier = comp.match_tier or ""
+        if verdict == "VISUAL_MISMATCH":
+            rows.append(
+                {
+                    "title": comp.title or "",
+                    "url": comp.url or "",
+                    "source": comp.source or "",
+                    "price_type": comp.price_type or "",
+                    "match_tier": tier,
+                    "raw_eur": None if raw_eur is None else round(raw_eur, 2),
+                    "effective_eur": None,
+                    "weight": 0.0,
+                    "liquidity_discount_applied": comp.price_type == "active_listing",
+                    "excluded_by_visual_judge": True,
+                    "completeness_mismatch": completeness,
+                }
+            )
+            continue
         if tier == "EXACT_MATCH":
             exact_count += 1
         elif tier == "CLOSE_VARIANT":
             close_count += 1
         effective = _effective_eur(raw_eur, comp.price_type or "", liquidity_discount)
         weight = _weight_for(tier)
+        if completeness:
+            weight = min(weight, 0.20)
         weighted.append((effective, weight))
         rows.append(
             {
@@ -167,10 +174,12 @@ def compute_statistical_anchor(
                 "effective_eur": round(effective, 2),
                 "weight": weight,
                 "liquidity_discount_applied": comp.price_type == "active_listing",
+                "excluded_by_visual_judge": False,
+                "completeness_mismatch": completeness,
             }
         )
 
-    valid_count = len(rows)
+    valid_count = sum(1 for row in rows if not row.get("excluded_by_visual_judge"))
     if valid_count == 0:
         anchor_mid = None
         anchor_low = None

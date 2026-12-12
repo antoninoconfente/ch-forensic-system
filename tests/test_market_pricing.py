@@ -35,15 +35,53 @@ def test_ebay_listing_is_reclassified_off_sold_auction():
     assert comp.price_type == "sold_auction"
 
 
-def test_explicit_sold_signal_keeps_auction_result():
+def test_ebay_source_without_url_ignores_sold_wording():
     comp = _comp(
-        url="https://www.ebay.com/itm/123456",
+        url="",
+        source="eBay",
         price_type="sold_auction",
-        title="Juego de café vendido",
+        notes="Lote vendido sold site:ebay.com",
     )
     updated, note = enforce_comparable_price_type(comp)
-    assert updated.price_type == "sold_auction"
-    assert note is None
+    assert updated.price_type == "active_listing"
+    assert note and note.startswith("[PRICE_TYPE_GUARD]")
+
+
+def test_closed_auction_houses_keep_sold_auction():
+    for source, url in (
+        ("Catawiki", "https://www.catawiki.com/l/99"),
+        ("Christie's", "https://www.christies.com/lot/1"),
+    ):
+        updated, note = enforce_comparable_price_type(
+            _comp(source=source, url=url, price_type="sold_auction", title="Rematado")
+        )
+        assert updated.price_type == "sold_auction"
+        assert note is None
+
+
+def test_visual_mismatch_is_excluded_and_completeness_caps_weight():
+    mismatch = _comp(
+        price_estimate="1000 EUR",
+        price_type="active_listing",
+        match_tier="EXACT_MATCH",
+        visual_verdict="VISUAL_MISMATCH",
+    )
+    incomplete = _comp(
+        source="Catawiki",
+        url="https://www.catawiki.com/l/2",
+        price_estimate="200 EUR",
+        price_type="sold_auction",
+        match_tier="CLOSE_VARIANT",
+        visual_completeness_mismatch=True,
+    )
+    anchor = compute_statistical_anchor([mismatch, incomplete])
+    excluded = next(row for row in anchor["comparables"] if row["excluded_by_visual_judge"])
+    kept = next(row for row in anchor["comparables"] if row["completeness_mismatch"])
+    assert excluded["weight"] == 0.0
+    assert anchor["exact_count"] == 0
+    assert anchor["valid_count"] == 1
+    assert kept["weight"] <= 0.20
+    assert anchor["close_count"] == 1
 
 
 def test_fx_and_active_listing_discount():

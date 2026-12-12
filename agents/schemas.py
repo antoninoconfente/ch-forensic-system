@@ -938,6 +938,13 @@ class TaxonomyGuess(BaseModel):
 _MATCH_TIERS = {"", "EXACT_MATCH", "CLOSE_VARIANT", "CATEGORY_PROXY", "INSUFFICIENT_DATA"}
 _PRICE_TYPES = {"", "sold_auction", "active_listing", "catalog_estimate", "unknown"}
 _LOT_FORMATS = {"", "single_item", "complete_set", "incomplete_set", "mixed_lot", "unknown"}
+_VISUAL_VERDICTS = {"", "EXACT_VISUAL", "SIMILAR_VISUAL", "VISUAL_MISMATCH", "UNVERIFIED"}
+_VISUAL_VERDICT_ALIASES = {
+    "EXACTVISUAL": "EXACT_VISUAL",
+    "SIMILARVISUAL": "SIMILAR_VISUAL",
+    "VISUALMISMATCH": "VISUAL_MISMATCH",
+    "UNVERIFIED": "UNVERIFIED",
+}
 _COVERAGE_STATUSES = {
     "",
     "direct_comparables",
@@ -1050,6 +1057,22 @@ class MarketComparable(BaseModel):
         default="",
         description="Diferencias clave respecto a la pieza peritada (patrón, nº de piezas, época, estado, firma).",
     )
+    thumbnail_url: str = Field(
+        default="",
+        description="URL verificada de la miniatura del comparable.",
+    )
+    visual_verdict: Literal["", "EXACT_VISUAL", "SIMILAR_VISUAL", "VISUAL_MISMATCH", "UNVERIFIED"] = Field(
+        default="",
+        description="Veredicto del Juez Visual Multimodal.",
+    )
+    visual_audit_note: str = Field(
+        default="",
+        description="Observación breve del Juez Visual sobre identidad y completitud.",
+    )
+    visual_completeness_mismatch: bool = Field(
+        default=False,
+        description="True si la imagen del comparable muestra ausencia de componentes clave respecto a la pieza peritada.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -1078,6 +1101,18 @@ class MarketComparable(BaseModel):
             _LOT_FORMAT_ALIASES,
             unknown_fallback="unknown" if _enum_token(data.get("lot_format")) else "",
         )
+        data["visual_verdict"] = _coerce_closed_enum(
+            data.get("visual_verdict"),
+            _VISUAL_VERDICTS,
+            _VISUAL_VERDICT_ALIASES,
+            uppercase=True,
+            unknown_fallback="",
+        )
+        flag = data.get("visual_completeness_mismatch")
+        if isinstance(flag, str):
+            data["visual_completeness_mismatch"] = flag.strip().casefold() in {"1", "true", "yes", "si", "sí"}
+        else:
+            data["visual_completeness_mismatch"] = bool(flag)
         return data
 
 

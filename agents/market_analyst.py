@@ -37,6 +37,7 @@ from agents.market_pricing import (
     detect_valuation_red_flags,
     enforce_comparable_price_type,
 )
+from agents.visual_judge import run_visual_judge
 from agents.schemas import ForensicReport, MarketComparable, MarketValuationReport
 from utils.gemini_api import GeminiAPIError, api_metrics_line_from_response, append_api_metrics_lines
 from auth.supabase_auth import get_current_user_email
@@ -267,6 +268,7 @@ class MarketIntelligenceAgent:
         expert_entries: list | None = None,
         forensic_handoff: dict | None = None,
         lens_visual_matches: list[dict] | None = None,
+        evidence_image_paths: list[str] | None = None,
     ) -> MarketValuationReport | None:
         t0 = time.perf_counter()
         self._tool_calls_count = 0
@@ -381,6 +383,8 @@ class MarketIntelligenceAgent:
                 handoff if isinstance(handoff, dict) else {},
                 case_id=case_id,
                 user_email=resolved_email,
+                lens_visual_matches=lens_visual_matches,
+                evidence_image_paths=evidence_image_paths,
             )
             if self._api_metrics_buffer:
                 trail = append_api_metrics_lines(report.global_audit_trail, list(self._api_metrics_buffer))
@@ -514,9 +518,10 @@ class MarketIntelligenceAgent:
             return report
         revised = self._sanitize_comparable_urls(revised)
         revised = self._apply_price_type_guards(revised)
+        revised = self._restore_visual_judgement(revised, report.external_comparables)
         trail = list(revised.global_audit_trail or [])
         for line in report.global_audit_trail or []:
-            if line.startswith(("[URL_GUARD]", "[PRICE_TYPE_GUARD]", "[EXISTENCE_PIVOT]")) and line not in trail:
+            if line.startswith(("[URL_GUARD]", "[PRICE_TYPE_GUARD]", "[EXISTENCE_PIVOT]", "[VISUAL_JUDGE]")) and line not in trail:
                 trail.append(line)
         trail.append("[SELF_AUDIT] Auto-revisión ejecutada sobre la banda y la cobertura de mercado.")
         return revised.model_copy(update={"global_audit_trail": trail})
@@ -528,9 +533,27 @@ class MarketIntelligenceAgent:
         *,
         case_id: str,
         user_email: str | None,
+        lens_visual_matches: list[dict] | None = None,
+        evidence_image_paths: list[str] | None = None,
     ) -> MarketValuationReport:
         report = self._sanitize_comparable_urls(report)
         report = self._apply_price_type_guards(report)
+        judged, visual_lines = run_visual_judge(
+            list(report.external_comparables or []),
+            evidence_image_paths=evidence_image_paths,
+            lens_visual_matches=lens_visual_matches,
+            observed_urls=self._observed_serper_urls,
+            handoff=handoff,
+            client=self.client,
+            model_name=self.model_name,
+            case_id=case_id,
+            user_email=user_email,
+        )
+        trail = list(report.global_audit_trail or [])
+        for line in visual_lines:
+            if line not in trail:
+                trail.append(line)
+        report = report.model_copy(update={"external_comparables": judged, "global_audit_trail": trail})
         preliminary = compute_statistical_anchor(report.external_comparables)
         existence_note = ""
         if preliminary["exact_count"] == 0 and preliminary["close_count"] == 0:
@@ -567,6 +590,36 @@ class MarketIntelligenceAgent:
             )
             report = report.model_copy(update={"confidence_score": cap, "global_audit_trail": trail})
         return report
+
+    def _restore_visual_judgement(
+        self,
+        revised: MarketValuationReport,
+        judged: list[MarketComparable],
+    ) -> MarketValuationReport:
+        prior_by_key: dict[str, MarketComparable] = {}
+        for comp in judged or []:
+            key = _normalize_url_key(comp.url) or (comp.title or "").strip().casefold()
+            if key:
+                prior_by_key[key] = comp
+        restored = []
+        for comp in revised.external_comparables or []:
+            key = _normalize_url_key(comp.url) or (comp.title or "").strip().casefold()
+            prior = prior_by_key.get(key)
+            if prior is None or not (prior.visual_verdict or prior.thumbnail_url):
+                restored.append(comp)
+                continue
+            update = {
+                "thumbnail_url": prior.thumbnail_url,
+                "visual_verdict": prior.visual_verdict,
+                "visual_audit_note": prior.visual_audit_note,
+                "visual_completeness_mismatch": prior.visual_completeness_mismatch,
+            }
+            if prior.visual_verdict in {"EXACT_VISUAL", "VISUAL_MISMATCH"}:
+                update["match_tier"] = prior.match_tier
+            if prior.visual_verdict == "VISUAL_MISMATCH" or prior.visual_completeness_mismatch:
+                update["what_differs"] = prior.what_differs
+            restored.append(comp.model_copy(update=update))
+        return revised.model_copy(update={"external_comparables": restored})
 
     def _remember_observed_url(self, url: str, *, overwrite: bool = False) -> None:
         canonical = str(url or "").strip().rstrip(".,);")
