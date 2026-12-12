@@ -334,13 +334,6 @@ def _render_comparables(title: str, rows: list, *, is_internal: bool = False) ->
             if label:
                 meta_bits.append(label)
         lot_url = _safe_http_url(_text(row.get("url")))
-        link_html = ""
-        if lot_url:
-            href = html.escape(lot_url, quote=True)
-            link_html = (
-                f"<a class='mt-1 inline-block text-sm text-[#141413] underline decoration-[#141413]/40' "
-                f"href='{href}' target='_blank' rel='noopener noreferrer'>Ver lote ↗</a>"
-            )
         price_html = (
             f"<span class='text-sm font-semibold text-[#141413] whitespace-nowrap'>{html.escape(price)}</span>"
             if price
@@ -369,19 +362,23 @@ def _render_comparables(title: str, rows: list, *, is_internal: bool = False) ->
                 if narrative
                 else ""
             )
-        ui.html(
-            "<div class='border-b border-[#B8B2A4] py-4'>"
-            "<div class='flex justify-between items-baseline gap-4 flex-wrap'>"
-            "<div>"
-            f"<span class='micro-coord block'>{html.escape(' · '.join(meta_bits))}</span>"
-            f"<div class='editorial-serif text-xl text-[#141413] leading-snug'>{html.escape(name)}</div>"
-            f"{link_html}"
-            "</div>"
-            f"{price_html}"
-            "</div>"
-            f"{body_html}"
-            "</div>"
-        )
+        with ui.column().classes("w-full gap-1 border-b border-[#B8B2A4] py-4"):
+            with ui.row().classes("w-full justify-between items-baseline gap-4 flex-wrap"):
+                with ui.column().classes("gap-0"):
+                    ui.html(
+                        f"<span class='micro-coord block'>{html.escape(' · '.join(meta_bits))}</span>"
+                    )
+                    ui.html(
+                        f"<div class='editorial-serif text-xl text-[#141413] leading-snug'>{html.escape(name)}</div>"
+                    )
+                    if lot_url:
+                        ui.link("Ver lote ↗", lot_url, new_tab=True).classes(
+                            "text-sm text-[#141413] underline decoration-[#141413]/40"
+                        )
+                if price_html:
+                    ui.html(price_html)
+            if body_html:
+                ui.html(body_html)
 
 
 def _render_market_sections(market_report: dict, *, compact: bool) -> None:

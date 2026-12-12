@@ -7,18 +7,41 @@ import time
 from PIL import Image, ImageChops
 from database.client import log_finops_metric, supabase
 
-def get_visual_context(
+def _lens_match_record(match: dict) -> dict | None:
+    title = str(match.get("title") or "").strip()
+    url = str(match.get("link") or "").strip()
+    if not title and not url:
+        return None
+    price = match.get("price")
+    if isinstance(price, dict):
+        price_raw = str(price.get("value") or price.get("extracted_value") or "").strip()
+        currency = str(price.get("currency") or "").strip()
+    else:
+        price_raw = str(price or "").strip()
+        currency = ""
+    return {
+        "title": title,
+        "url": url,
+        "source": str(match.get("source") or "Google Lens").strip(),
+        "price_raw": price_raw,
+        "currency": currency,
+        "thumbnail": str(match.get("thumbnail") or "").strip(),
+    }
+
+
+def get_visual_context_and_matches(
     image_paths: list[str],
     *,
     case_id: str | None = None,
     user_email: str | None = None,
-) -> str:
-    """Sube la imagen a Supabase Storage con Auto-Crop, genera una URL absoluta y consulta SerpApi (Google Lens)."""
+    max_matches: int = 8,
+) -> tuple[str, list[dict]]:
+    """Misma consulta Google Lens, con el bloque de texto forense y las fichas estructuradas."""
     # Nueva API Key de SerpApi inyectada directamente
     api_key = "dc551cfa513bb6d364a342fa1baea27f78067a02c860535eaff469e0e6519df2"
     
     if not image_paths or not supabase:
-        return ""
+        return "", []
         
     image_path = image_paths[0]
     temp_object_path = f"lens_temp/lens_{uuid.uuid4().hex[:8]}.jpg"
@@ -102,9 +125,16 @@ def get_visual_context(
         visual_matches = data.get("visual_matches", [])
         if not visual_matches:
             print("[VISIÓN TRACE] SerpApi devolvió 200 pero 0 visual_matches.")
-            return ""
+            return "", []
             
         top_matches = [match.get("title") for match in visual_matches[:5] if match.get("title")]
+        structured_matches = []
+        for match in visual_matches[:max_matches]:
+            if not isinstance(match, dict):
+                continue
+            record = _lens_match_record(match)
+            if record:
+                structured_matches.append(record)
         
         context_block = (
             "\n[CONTEXTO VISUAL AUTOMÁTICO (BÚSQUEDA INVERSA - SERPAPI)]\n"
@@ -112,8 +142,23 @@ def get_visual_context(
             f"- {', '.join(top_matches)}\n"
             "Utiliza estas coincidencias para identificar la marca, modelo o autor exacto si no son visibles a simple vista en la pieza.\n"
         )
-        return context_block
+        return context_block, structured_matches
         
     except Exception as e:
         print(f"[LENS FALLBACK] Error con SerpApi: {e}")
-        return ""
+        return "", []
+
+
+def get_visual_context(
+    image_paths: list[str],
+    *,
+    case_id: str | None = None,
+    user_email: str | None = None,
+) -> str:
+    """Sube la imagen a Supabase Storage con Auto-Crop, genera una URL absoluta y consulta SerpApi (Google Lens)."""
+    context_block, _matches = get_visual_context_and_matches(
+        image_paths,
+        case_id=case_id,
+        user_email=user_email,
+    )
+    return context_block

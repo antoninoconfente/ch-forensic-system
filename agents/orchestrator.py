@@ -51,7 +51,7 @@ from utils.expert_evidence import (
     normalize_expert_evidence,
 )
 from utils.gemini_api import GeminiAPIError, append_api_metrics_lines
-from utils.lens_search import get_visual_context
+from utils.lens_search import get_visual_context_and_matches
 from utils.markdown_format import renumber_markdown_headers
 from utils.user_notify import notify_ai_error
 from src.research.ai_agent import LocalAIAgent
@@ -444,6 +444,7 @@ def _orchestrator_halt_for_rfi(
         "successful_queries": [],
         "expert_evidence": expert_entries,
         "lens_visual_context": prior_extras.get("lens_visual_context") or "",
+        "lens_visual_matches": list(prior_extras.get("lens_visual_matches") or []),
         "lens_analyzed_paths": list(prior_extras.get("lens_analyzed_paths") or []),
         "workflow_state": WORKFLOW_AWAITING_EXPERT,
         "suggested_status": "awaiting_expert",
@@ -1187,21 +1188,26 @@ class ExpertCouncilOrchestrator:
 
         current_lens_sig = _image_path_signature(paths)
         cached_lens_context = str(prior_extras.get("lens_visual_context") or "").strip()
+        cached_lens_matches = prior_extras.get("lens_visual_matches") or []
+        if not isinstance(cached_lens_matches, list):
+            cached_lens_matches = []
         cached_lens_paths = prior_extras.get("lens_analyzed_paths") or []
         cached_sig = set(_image_path_signature(cached_lens_paths if isinstance(cached_lens_paths, list) else []))
         lens_cache_covers_paths = bool(cached_sig) and set(current_lens_sig).issubset(cached_sig)
         if prior_forensic_report and lens_cache_covers_paths and (cached_lens_context or cached_sig):
             lens_context = cached_lens_context
+            prior_extras["lens_visual_matches"] = cached_lens_matches
             _council_log(
                 "[VISIÓN] Caché Google Lens reutilizada (sin fotografías nuevas en reanudación RFI)."
             )
         else:
-            lens_context = get_visual_context(
+            lens_context, lens_matches = get_visual_context_and_matches(
                 paths,
                 case_id=case_id,
                 user_email=pipeline_user_email,
             )
             prior_extras["lens_visual_context"] = lens_context or ""
+            prior_extras["lens_visual_matches"] = list(lens_matches or [])
             prior_extras["lens_analyzed_paths"] = current_lens_sig
             _council_log("[VISIÓN] Búsqueda inversa ejecutada y guardada en caché del expediente.")
         if lens_context and lens_context not in context_notes:
@@ -1301,6 +1307,7 @@ class ExpertCouncilOrchestrator:
                 user_email=pipeline_user_email,
                 expert_entries=expert_entries,
                 forensic_handoff=market_handoff,
+                lens_visual_matches=list(prior_extras.get("lens_visual_matches") or []),
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)
@@ -1428,6 +1435,7 @@ class ExpertCouncilOrchestrator:
         if pipeline_user_email:
             draft_extras["user_email"] = pipeline_user_email
         draft_extras["lens_visual_context"] = prior_extras.get("lens_visual_context") or ""
+        draft_extras["lens_visual_matches"] = list(prior_extras.get("lens_visual_matches") or [])
         draft_extras["lens_analyzed_paths"] = list(prior_extras.get("lens_analyzed_paths") or [])
         dossier_seed = {
             "forensic_report": forensic_dump or prior_forensic_report or {},
@@ -1459,6 +1467,7 @@ class ExpertCouncilOrchestrator:
         if pipeline_user_email:
             pipeline_meta["user_email"] = pipeline_user_email
         pipeline_meta["lens_visual_context"] = prior_extras.get("lens_visual_context") or ""
+        pipeline_meta["lens_visual_matches"] = list(prior_extras.get("lens_visual_matches") or [])
         pipeline_meta["lens_analyzed_paths"] = list(prior_extras.get("lens_analyzed_paths") or [])
         pipeline_meta, draft_extras, banner_projection, rfi_paused, pending_rfi_count = (
             _close_investigation_state(
@@ -1600,11 +1609,12 @@ class ExpertCouncilOrchestrator:
                 clean_user_notes,
                 web_context,
                 case_id,
-                prior_market_report=prior_market if prior_market else None,
+                prior_market_report=None,
                 expert_resolution_directive=expert_directive,
                 user_email=pipeline_user_email,
                 expert_entries=expert_entries,
                 forensic_handoff=market_handoff,
+                lens_visual_matches=list(metadata.get("lens_visual_matches") or []),
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)

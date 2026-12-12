@@ -237,21 +237,35 @@ def _extract_true_market_valuation(dictamen: str, metadata: dict = None) -> dict
 
     banner = str(meta.get("market_value_range") or "").strip()
     market_struct = meta.get("market_valuation_report") or {}
-    if banner and market_valuation_is_computed(market_struct):
-        mid = None
+
+    gem_data = meta.get("gemology_data") or {}
+    gem_val = (gem_data.get("valuation") or {}).get("piece_eur")
+    if gem_data.get("_user_saved") and gem_data.get("applies") and gem_val:
+        return {
+            "display": format_gem_eur(gem_val),
+            "mid_eur": float(gem_val),
+            "wholesale": "—",
+            "auction": "—",
+            "retail": format_gem_eur(gem_val),
+        }
+
+    if market_valuation_is_computed(market_struct):
+        struct_label, struct_mid = _structured_market_commercial_label(market_struct)
+        display = banner or struct_label or "EN EVALUACIÓN"
+        mid = struct_mid
         low = meta.get("market_valuation_low", meta.get("min_price"))
         high = meta.get("market_valuation_high", meta.get("max_price"))
         try:
             if low is not None and high is not None:
                 mid = round((float(low) + float(high)) / 2.0, 2)
         except (TypeError, ValueError):
-            mid = None
+            mid = struct_mid
         return {
-            "display": banner,
+            "display": display,
             "mid_eur": mid,
             "wholesale": "—",
             "auction": "—",
-            "retail": banner,
+            "retail": display,
         }
 
     def _find_band(keywords: str):
@@ -288,17 +302,6 @@ def _extract_true_market_valuation(dictamen: str, metadata: dict = None) -> dict
     if not header_label and struct_label:
         header_label = struct_label
         header_mid = struct_mid
-
-    gem_data = meta.get("gemology_data") or {}
-    gem_val = (gem_data.get("valuation") or {}).get("piece_eur")
-    if gem_data.get("_user_saved") and gem_data.get("applies") and gem_val:
-        return {
-            "display": format_gem_eur(gem_val),
-            "mid_eur": float(gem_val),
-            "wholesale": _commercial_band_label(wholesale_band) or "—",
-            "auction": _commercial_band_label(auction_band) or "—",
-            "retail": format_gem_eur(gem_val),
-        }
 
     if header_label:
         return {

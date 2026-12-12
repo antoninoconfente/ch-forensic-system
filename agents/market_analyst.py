@@ -32,6 +32,11 @@ from agents.council_prompts import (
     WEB_RAG_QUALITY_DIRECTIVE,
 )
 from agents.handoff import build_forensic_to_market_handoff
+from agents.market_pricing import (
+    compute_statistical_anchor,
+    detect_valuation_red_flags,
+    enforce_comparable_price_type,
+)
 from agents.schemas import ForensicReport, MarketComparable, MarketValuationReport
 from utils.gemini_api import GeminiAPIError, api_metrics_line_from_response, append_api_metrics_lines
 from auth.supabase_auth import get_current_user_email
@@ -127,6 +132,82 @@ def _search_live_auction_records_with_urls(query: str) -> tuple[str, list[str]]:
         return f"Error de conexión en búsqueda web: {e}", []
 
 
+_NOBLE_MATERIAL_MARKERS = (
+    "oro",
+    "plata",
+    "platino",
+    "paladio",
+    "gold",
+    "silver",
+    "platinum",
+    "diamante",
+    "esmeralda",
+    "rubí",
+    "rubi",
+    "zafiro",
+    "jade",
+    "marfil",
+)
+_BRAND_ATTRIBUTE_KEYS = {
+    "maker",
+    "brand",
+    "firma",
+    "autor",
+    "author",
+    "manufacturer",
+    "designer",
+    "fabricante",
+}
+_INTRINSIC_FLOOR_MARKERS = ("oro", "gold", "platino", "platinum", "plata", "silver", "diamante")
+
+
+def search_documentary_archive(query: str) -> tuple[str, list[str]]:
+    """Una consulta Serper de archivo, sin palabras de precio."""
+    cleaned = re.sub(r"\b(precio|price|sold|eur|usd|gbp)\b", " ", str(query or ""), flags=re.IGNORECASE)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return "Consulta documental vacía.", []
+    return _search_live_auction_records_with_urls(cleaned)
+
+
+def _handoff_brand(handoff: dict) -> str:
+    attributes = handoff.get("key_attributes") if isinstance(handoff.get("key_attributes"), dict) else {}
+    for key, value in attributes.items():
+        if str(key).casefold() in _BRAND_ATTRIBUTE_KEYS and str(value or "").strip():
+            return str(value).strip()
+    return ""
+
+
+def _handoff_has_noble_material(handoff: dict) -> bool:
+    blob = " ".join(str(item) for item in (handoff.get("materials") or [])).casefold()
+    blob = f"{blob} {str(handoff.get('purity_or_grade') or '').casefold()}"
+    if any(marker in blob for marker in _NOBLE_MATERIAL_MARKERS):
+        return True
+    return bool(handoff.get("detected_gemstones"))
+
+
+def _existence_pivot_query(handoff: dict) -> str:
+    brand = _handoff_brand(handoff)
+    has_serial = bool(handoff.get("has_factory_serial")) or bool(handoff.get("serial_decoding"))
+    if not brand and not has_serial and not _handoff_has_noble_material(handoff):
+        return ""
+    item = str(handoff.get("item_type") or handoff.get("category_name") or "").strip()
+    subject = brand or str(handoff.get("suggested_title") or "").strip()
+    query = " ".join(part for part in (subject, item) if part).strip()
+    if not query:
+        return ""
+    return f"{query} catalog OR archive OR museum OR reference"
+
+
+def _has_intrinsic_value_floor(handoff: dict) -> bool:
+    if handoff.get("detected_gemstones"):
+        return True
+    if str(handoff.get("purity_or_grade") or "").strip():
+        return True
+    blob = " ".join(str(item) for item in (handoff.get("materials") or [])).casefold()
+    return any(marker in blob for marker in _INTRINSIC_FLOOR_MARKERS)
+
+
 def search_live_auction_records(query: str) -> str:
     """
     Busca en internet precios reales, remates históricos y lotes activos.
@@ -185,6 +266,7 @@ class MarketIntelligenceAgent:
         user_email: str | None = None,
         expert_entries: list | None = None,
         forensic_handoff: dict | None = None,
+        lens_visual_matches: list[dict] | None = None,
     ) -> MarketValuationReport | None:
         t0 = time.perf_counter()
         self._tool_calls_count = 0
@@ -230,6 +312,7 @@ class MarketIntelligenceAgent:
 
             self.reset_api_metrics()
             self._register_context_urls(web_market_context)
+            lens_block = self._register_lens_matches(lens_visual_matches)
             resolution_header = ""
             if (expert_resolution_directive or "").strip():
                 resolution_header = f"{expert_resolution_directive.strip()}\n\n"
@@ -278,6 +361,7 @@ class MarketIntelligenceAgent:
                 f"{web_market_context or '—'}\n\n"
                 f"Comparables internos semilla:\n{json.dumps([c.model_dump() for c in internal_seed], ensure_ascii=False)}"
                 f"{prior_anchor}"
+                f"{lens_block}"
             )
 
             search_tool = self._wrap_search_tool(case_id, resolved_email)
@@ -292,7 +376,12 @@ class MarketIntelligenceAgent:
                 return self._fallback_report(internal_seed, web_market_context)
 
             report = MarketValuationReport.model_validate(json.loads(_strip_json_fence(raw)))
-            report = self._sanitize_comparable_urls(report)
+            report = self._finalize_priced_report(
+                report,
+                handoff if isinstance(handoff, dict) else {},
+                case_id=case_id,
+                user_email=resolved_email,
+            )
             if self._api_metrics_buffer:
                 trail = append_api_metrics_lines(report.global_audit_trail, list(self._api_metrics_buffer))
                 report = report.model_copy(update={"global_audit_trail": trail})
@@ -331,6 +420,153 @@ class MarketIntelligenceAgent:
                 precedents,
                 web_market_context,
             )
+
+    def _register_lens_matches(self, matches: list[dict] | None) -> str:
+        lines: list[str] = []
+        for match in matches or []:
+            if not isinstance(match, dict):
+                continue
+            url = str(match.get("url") or "").strip()
+            if url:
+                self._remember_observed_url(url, overwrite=False)
+            title = str(match.get("title") or "").strip()
+            if not title and not url:
+                continue
+            source = str(match.get("source") or "Google Lens").strip()
+            price = str(match.get("price_raw") or "").strip()
+            lines.append(f"- {title or 'Sin título'} | {source} | {price or 'sin precio'} | {url}")
+        if not lines:
+            return ""
+        return (
+            "\n\nCandidatos visuales de Google Lens. Suelen ser anuncios activos (Nivel 3) "
+            "y quedan sujetos al descuento de liquidez; no los trates como remate vendido "
+            "salvo confirmación explícita de cierre:\n"
+            + "\n".join(lines[:8])
+        )
+
+    def _apply_price_type_guards(self, report: MarketValuationReport) -> MarketValuationReport:
+        cleaned = []
+        trail = list(report.global_audit_trail or [])
+        for comp in report.external_comparables or []:
+            updated, note = enforce_comparable_price_type(comp)
+            cleaned.append(updated)
+            if note and note not in trail:
+                trail.append(note)
+        return report.model_copy(update={"external_comparables": cleaned, "global_audit_trail": trail})
+
+    def _run_existence_pivot(self, handoff: dict) -> str:
+        query = _existence_pivot_query(handoff)
+        if not query:
+            return ""
+        text, links = search_documentary_archive(query)
+        for link in links:
+            self._remember_observed_url(link, overwrite=True)
+        excerpt = " ".join(str(text or "").split())[:280]
+        return f"[EXISTENCE_PIVOT] Consulta documental: {query}. Resultado: {excerpt or 'sin texto'}"
+
+    def _self_audit_report(
+        self,
+        report: MarketValuationReport,
+        anchor: dict,
+        red_flags: list[str],
+        existence_note: str,
+        handoff: dict,
+        *,
+        case_id: str,
+        user_email: str | None,
+    ) -> MarketValuationReport:
+        system = (
+            "Eres el tasador revisando tu propio JSON de MarketValuationReport. "
+            "Devuelve SOLO JSON válido, sin herramientas. "
+            "Dos salidas válidas: "
+            "(a) Autocorregir estimated_value_low, estimated_value_high, recommended_acquisition_ceiling, "
+            "market_coverage_status, pricing_rationale e investment_verdict para alinearlos con los comparables "
+            "netos en EUR. No contradigas el valor de lote con una multiplicación lineal de piezas sueltas. "
+            "(b) Mantener una prima solo si el paquete forense aporta evidencia física concreta "
+            "(punzón, serial, metal noble o gema identificada). Déjala explícita en pricing_rationale "
+            "y asume que la confianza quedará limitada por el techo determinista. "
+            "No inventes URLs: copia url solo si ya estaba en el JSON."
+        )
+        prompt = json.dumps(
+            {
+                "reporte_actual": report.model_dump(),
+                "ancla_eur": anchor,
+                "banderas_rojas": red_flags,
+                "pivote_existencia": existence_note,
+                "forense": handoff,
+            },
+            ensure_ascii=False,
+        )
+        try:
+            raw = self._generate_json(
+                system,
+                prompt,
+                search_tool=None,
+                case_id=case_id,
+                user_email=user_email,
+                use_tools=False,
+            )
+            if not raw:
+                return report
+            revised = MarketValuationReport.model_validate(json.loads(_strip_json_fence(raw)))
+        except Exception as exc:
+            _market_log(f"[MERCADO] Auto-revisión descartada: {exc}")
+            return report
+        revised = self._sanitize_comparable_urls(revised)
+        revised = self._apply_price_type_guards(revised)
+        trail = list(revised.global_audit_trail or [])
+        for line in report.global_audit_trail or []:
+            if line.startswith(("[URL_GUARD]", "[PRICE_TYPE_GUARD]", "[EXISTENCE_PIVOT]")) and line not in trail:
+                trail.append(line)
+        trail.append("[SELF_AUDIT] Auto-revisión ejecutada sobre la banda y la cobertura de mercado.")
+        return revised.model_copy(update={"global_audit_trail": trail})
+
+    def _finalize_priced_report(
+        self,
+        report: MarketValuationReport,
+        handoff: dict,
+        *,
+        case_id: str,
+        user_email: str | None,
+    ) -> MarketValuationReport:
+        report = self._sanitize_comparable_urls(report)
+        report = self._apply_price_type_guards(report)
+        preliminary = compute_statistical_anchor(report.external_comparables)
+        existence_note = ""
+        if preliminary["exact_count"] == 0 and preliminary["close_count"] == 0:
+            existence_note = self._run_existence_pivot(handoff)
+            if existence_note:
+                trail = list(report.global_audit_trail or [])
+                trail.append(existence_note)
+                report = report.model_copy(update={"global_audit_trail": trail})
+        anchor = compute_statistical_anchor(report.external_comparables)
+        red_flags = detect_valuation_red_flags(
+            report,
+            anchor,
+            has_intrinsic_floor=_has_intrinsic_value_floor(handoff),
+        )
+        if red_flags or existence_note:
+            report = self._self_audit_report(
+                report,
+                anchor,
+                red_flags,
+                existence_note,
+                handoff,
+                case_id=case_id,
+                user_email=user_email,
+            )
+        anchor = compute_statistical_anchor(report.external_comparables)
+        current = int(report.confidence_score or 0)
+        cap = int(anchor["confidence_cap"])
+        if current > cap:
+            trail = list(report.global_audit_trail or [])
+            trail.append(
+                f"[CONFIDENCE_CAP] Confianza {current} limitada a {cap} "
+                f"por evidencia real (exactos={anchor['exact_count']}, "
+                f"variantes={anchor['close_count']}, válidos={anchor['valid_count']})."
+            )
+            report = report.model_copy(update={"confidence_score": cap, "global_audit_trail": trail})
+        return report
 
     def _remember_observed_url(self, url: str, *, overwrite: bool = False) -> None:
         canonical = str(url or "").strip().rstrip(".,);")
@@ -579,20 +815,24 @@ class MarketIntelligenceAgent:
         search_tool=search_live_auction_records,
         case_id: str | None = None,
         user_email: str | None = None,
+        use_tools: bool = True,
     ) -> str | None:
         last_exc: Exception | None = None
         for attempt in range(3):
             try:
-                # API chats: el SDK resuelve Tool Calls en bucle (equivalente operativo a generate_content + tools)
+                config_kwargs = {
+                    "system_instruction": system_instruction,
+                    "temperature": 0.2,
+                }
+                if use_tools and search_tool is not None:
+                    config_kwargs["tools"] = [search_tool]
+                    _market_log("[MERCADO] Iniciando razonamiento de tasación (Tool Calling habilitado)...")
+                else:
+                    _market_log("[MERCADO] Auto-revisión de tasación (sin herramientas)...")
                 chat = self.client.chats.create(
                     model=self.model_name,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        temperature=0.2,
-                        tools=[search_tool],
-                    ),
+                    config=types.GenerateContentConfig(**config_kwargs),
                 )
-                _market_log("[MERCADO] Iniciando razonamiento de tasación (Tool Calling habilitado)...")
                 response = chat.send_message(prompt)
                 self._capture_usage_from_response(response)
                 metric_line = api_metrics_line_from_response(response)
