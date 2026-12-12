@@ -31,11 +31,20 @@ MARKET_COMPARABLE_STRUCTURE_DIRECTIVE = """
 ESTRUCTURA OBLIGATORIA DE COMPARABLES (JSON):
 Los campos internal_precedents_used y external_comparables son LISTAS DE OBJETOS, nunca strings sueltos.
 Cada elemento debe ser un objeto MarketComparable con estas claves:
-  source, title, price_estimate, similarity_or_relevance, notes (todas string en prosa).
+  source, title, price_estimate, similarity_or_relevance, notes,
+  url, match_tier, price_type, lot_format, what_matches, what_differs.
+source, title, price_estimate, similarity_or_relevance, notes, url, what_matches y what_differs son texto.
+match_tier: "" | EXACT_MATCH | CLOSE_VARIANT | CATEGORY_PROXY | INSUFFICIENT_DATA.
+price_type: "" | sold_auction | active_listing | catalog_estimate | unknown.
+lot_format: "" | single_item | complete_set | incomplete_set | mixed_lot | unknown.
 Ejemplo válido (un ítem):
-  {"source": "CH_GALLERY", "title": "Anillo art déco esmeralda", "price_estimate": "~18.000 EUR",
-   "similarity_or_relevance": "Misma casa y época", "notes": "Precedente de galería CH"}
+  {"source": "Catawiki", "title": "Juego de café de 6 servicios", "price_estimate": "145 EUR",
+   "similarity_or_relevance": "Misma fábrica y década", "notes": "Lote vendido",
+   "url": "https://www.catawiki.com/l/123", "match_tier": "CLOSE_VARIANT",
+   "price_type": "sold_auction", "lot_format": "complete_set",
+   "what_matches": "Firma y época", "what_differs": "El lote es el juego completo"}
 PROHIBIDO: ["texto suelto", "otra cadena"] — eso invalida el informe.
+REGLA INQUEBRANTABLE DE URL: url debe ser copia literal de un enlace http o https devuelto por search_live_auction_records en esta sesión. Si no hay ese enlace exacto, deja url: "". Prohibido inventar, acortar o reconstruir URLs de memoria.
 """
 
 PRECEDENTS_NATURAL_LANGUAGE_DIRECTIVE = """
@@ -61,6 +70,8 @@ Si los comparables son pobres o nulos, mantén la valoración base sin fluctuaci
 Todo cambio de precio debe justificarse matemáticamente en global_audit_trail (media, min, max, fuente, EUR).
 Nunca dejes estimated_value_low, estimated_value_high ni recommended_acquisition_ceiling en blanco: si no hay remates, conserva la banda previa del expediente o declara una banda conservadora derivada del único dato fiable disponible (con penalización explícita en auditoría).
 Los campos estimated_value_low, estimated_value_high, valuation_low y valuation_high deben reflejar EXCLUSIVAMENTE la banda de Mercado Secundario / Fair Market Value del Escenario A (hipótesis principal). Nunca uses liquidación rápida, desguace ni wholesale en esos campos.
+REGLA DE LOTES Y DESPIECE: está PROHIBIDA la multiplicación lineal precio_unitario × N cuando el expediente sea un conjunto o set y existan comparables de juegos completos o incompletos. Ancla la banda al valor realista de conjunto, contemplando el descuento de mercado de un juego incompleto (por ejemplo 5 de 6 servicios).
+Si vender las piezas sueltas (break-up value) pudiera superar en teoría el valor como conjunto, mantén la banda en el valor realista del lote. Explica en pricing_rationale e investment_verdict la alternativa de venta fraccionada, su menor liquidez y el riesgo de stock residual.
 """
 
 MARKET_CASCADE_STRATEGY_DIRECTIVE = """
@@ -89,6 +100,20 @@ y si has tenido que aplicar el descuento de liquidez del Nivel 3 (incluye cálcu
 LEGACY_DICTAMEN_JSON_PROSE_DIRECTIVE = """
 PROHIBIDO FORMATO JSON EN DICTAMEN PÚBLICO: En las secciones «MÓDULO DE TASACIÓN» y «ESTRATEGIA DE MERCADO Y BUYER SEARCH»
 nunca incluyas llaves { }, arrays JSON, claves técnicas ni bloques de código. Redacta recomendaciones de puesta en valor y público objetivo en prosa profesional.
+"""
+
+MARKET_HONESTY_AND_COVERAGE_DIRECTIVE = """
+ABSTENCIÓN CALIBRADA:
+Tienes permiso explícito para declarar que no existe una coincidencia exacta en subastas.
+Nunca disfraces una variante cercana o un proxy de categoría como EXACT_MATCH.
+Rellena siempre what_matches y what_differs con total franqueza.
+DIAGNÓSTICO FORENSE × MERCADO (market_coverage_status y market_coverage_note):
+  * direct_comparables: existen comparables EXACT_MATCH fiables.
+  * close_variants_only: no hay match exacto; la valoración se apoya en variantes cercanas de la misma firma o época.
+  * archive_rarity_candidate: ausencia de remates combinada con señales forenses sólidas (punzones coherentes, manufactura fina, materiales nobles, serial válido).
+  * fantasy_or_anomaly_risk: ausencia de remates combinada con anomalías forenses relevantes (punzón irregular, anacronismo, materiales impropios). Frena cualquier prima de marca y acota al valor intrínseco o decorativo.
+  * unindexed_vintage: pieza cotidiana o de brocante, sin firma relevante ni historial online.
+market_coverage_note explica en una o dos frases ese diagnóstico y su cruce con autenticidad o anomalías del forense.
 """
 
 MARKET_FORENSIC_HYPOTHESIS_ALIGNMENT_DIRECTIVE = """

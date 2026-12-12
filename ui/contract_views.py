@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from nicegui import ui
 
@@ -30,6 +31,30 @@ _DIMENSION_LABELS = (
     ("height", "alto"),
     ("diameter", "Ø"),
 )
+_MATCH_TIER_LABELS = {
+    "EXACT_MATCH": "Coincidencia exacta",
+    "CLOSE_VARIANT": "Variante cercana",
+    "CATEGORY_PROXY": "Referencia de categoría",
+    "INSUFFICIENT_DATA": "Datos insuficientes",
+}
+_PRICE_TYPE_LABELS = {
+    "sold_auction": "Remate vendido",
+    "active_listing": "Anuncio activo",
+    "catalog_estimate": "Estimación de catálogo",
+}
+_LOT_FORMAT_LABELS = {
+    "single_item": "Pieza suelta",
+    "complete_set": "Conjunto completo",
+    "incomplete_set": "Conjunto incompleto",
+    "mixed_lot": "Lote mixto",
+}
+_COVERAGE_LABELS = {
+    "direct_comparables": "Comparables directos",
+    "close_variants_only": "Solo variantes cercanas",
+    "archive_rarity_candidate": "Candidato a rareza de archivo",
+    "fantasy_or_anomaly_risk": "Riesgo de fantasía o anomalía",
+    "unindexed_vintage": "Vintage sin índice",
+}
 
 
 def _as_dict(value: Any) -> dict:
@@ -258,6 +283,33 @@ def _render_forensic_block(forensic_report: dict) -> None:
     _prose(_text(forensic_report.get("technical_summary")) or "Sin resumen técnico en el contrato.")
 
 
+def _safe_http_url(url: str) -> str:
+    raw = str(url or "").strip()
+    parts = urlsplit(raw)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        return ""
+    return raw
+
+
+def _coverage_notice(market_report: dict) -> None:
+    status = _text(market_report.get("market_coverage_status"))
+    note = _text(market_report.get("market_coverage_note"))
+    if not note and status in {"", "direct_comparables"}:
+        return
+    label = _COVERAGE_LABELS.get(status) or "Cobertura de mercado"
+    note_html = (
+        f"<p class='m-0 mt-1 text-sm text-[#141413] leading-relaxed'>{html.escape(note)}</p>"
+        if note
+        else ""
+    )
+    ui.html(
+        "<div class='my-2 py-3 pl-4 pr-3' style='border-left:2px solid #141413;background:#EAE4D7'>"
+        f"<span class='micro-coord block'>{html.escape(label)}</span>"
+        f"{note_html}"
+        "</div>"
+    )
+
+
 def _render_comparables(title: str, rows: list, *, is_internal: bool = False) -> None:
     items = [row for row in rows if isinstance(row, dict)]
     if is_internal:
@@ -271,27 +323,59 @@ def _render_comparables(title: str, rows: list, *, is_internal: bool = False) ->
         price = _text(row.get("price_estimate"))
         relevance = _text(row.get("similarity_or_relevance"))
         notes = _text(row.get("notes"))
-        if relevance and relevance.casefold() == price.casefold():
-            relevance = ""
-        if notes and notes.casefold() in {price.casefold(), relevance.casefold()}:
-            notes = ""
-        narrative = " ".join(part for part in (relevance, notes) if part)
+        matches = _text(row.get("what_matches"))
+        differs = _text(row.get("what_differs"))
+        meta_bits = [source]
+        for label in (
+            _MATCH_TIER_LABELS.get(_text(row.get("match_tier")), ""),
+            _PRICE_TYPE_LABELS.get(_text(row.get("price_type")), ""),
+            _LOT_FORMAT_LABELS.get(_text(row.get("lot_format")), ""),
+        ):
+            if label:
+                meta_bits.append(label)
+        lot_url = _safe_http_url(_text(row.get("url")))
+        link_html = ""
+        if lot_url:
+            href = html.escape(lot_url, quote=True)
+            link_html = (
+                f"<a class='mt-1 inline-block text-sm text-[#141413] underline decoration-[#141413]/40' "
+                f"href='{href}' target='_blank' rel='noopener noreferrer'>Ver lote ↗</a>"
+            )
         price_html = (
             f"<span class='text-sm font-semibold text-[#141413] whitespace-nowrap'>{html.escape(price)}</span>"
             if price
             else ""
         )
-        body_html = (
-            f"<p class='m-0 mt-1.5 text-sm text-[#141413]/85 leading-relaxed'>{html.escape(narrative)}</p>"
-            if narrative
-            else ""
-        )
+        if matches or differs:
+            lines = []
+            if matches:
+                lines.append(f"<strong>Coincide:</strong> {html.escape(matches)}")
+            if differs:
+                lines.append(f"<strong>Difiere:</strong> {html.escape(differs)}")
+            if notes and notes.casefold() not in {matches.casefold(), differs.casefold()}:
+                lines.append(html.escape(notes))
+            body_html = "".join(
+                f"<p class='m-0 mt-1.5 text-sm text-[#141413]/85 leading-relaxed'>{line}</p>"
+                for line in lines
+            )
+        else:
+            if relevance and relevance.casefold() == price.casefold():
+                relevance = ""
+            if notes and notes.casefold() in {price.casefold(), relevance.casefold()}:
+                notes = ""
+            narrative = " ".join(part for part in (relevance, notes) if part)
+            body_html = (
+                f"<p class='m-0 mt-1.5 text-sm text-[#141413]/85 leading-relaxed'>{html.escape(narrative)}</p>"
+                if narrative
+                else ""
+            )
         ui.html(
             "<div class='border-b border-[#B8B2A4] py-4'>"
             "<div class='flex justify-between items-baseline gap-4 flex-wrap'>"
             "<div>"
-            f"<span class='micro-coord block'>{html.escape(source)}</span>"
+            f"<span class='micro-coord block'>{html.escape(' · '.join(meta_bits))}</span>"
             f"<div class='editorial-serif text-xl text-[#141413] leading-snug'>{html.escape(name)}</div>"
+            f"{link_html}"
             "</div>"
             f"{price_html}"
             "</div>"
@@ -344,6 +428,7 @@ def _render_market_sections(market_report: dict, *, compact: bool) -> None:
     _prose(rationale)
     if compact:
         return
+    _coverage_notice(market_report)
     _render_comparables(
         "Comparables externos de mercado",
         list(market_report.get("external_comparables") or []),

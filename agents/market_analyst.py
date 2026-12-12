@@ -15,11 +15,14 @@ from google import genai
 from google.genai import types
 from pydantic import ValidationError
 
+from urllib.parse import urlsplit, urlunsplit
+
 from agents.council_prompts import (
     GLOBAL_AUDIT_TRAIL_JSON_HINT,
     MARKET_CASCADE_STRATEGY_DIRECTIVE,
     MARKET_COMPARABLE_STRUCTURE_DIRECTIVE,
     MARKET_FORENSIC_HYPOTHESIS_ALIGNMENT_DIRECTIVE,
+    MARKET_HONESTY_AND_COVERAGE_DIRECTIVE,
     MARKET_JSON_PROSE_DIRECTIVE,
     MARKET_PRICE_ANCHOR_DIRECTIVE,
     MARKET_QUOTED_GEM_ASSETS_FORMULA_DIRECTIVE,
@@ -75,6 +78,55 @@ def _strip_json_fence(raw: str) -> str:
     return text.strip()
 
 
+_HTTP_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
+
+
+def _normalize_url_key(url: str) -> str:
+    raw = str(url or "").strip().rstrip(".,);")
+    if not raw:
+        return ""
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"} or not parts.netloc:
+        return ""
+    host = parts.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path = parts.path.rstrip("/")
+    return urlunsplit((scheme, host, path, parts.query, ""))
+
+
+def _search_live_auction_records_with_urls(query: str) -> tuple[str, list[str]]:
+    """Texto para el LLM y enlaces literales devueltos por Serper."""
+    _market_log(f"[TOOL CALL] Ejecutando búsqueda de mercado: '{query}'")
+    api_key = os.getenv("SERPER_API_KEY")
+    if not api_key:
+        _market_log("[TOOL CALL ERROR] SERPER_API_KEY no encontrada en variables de entorno.")
+        return "Error: SERPER_API_KEY no encontrada en variables de entorno.", []
+
+    try:
+        url = "https://google.serper.dev/search"
+        payload = json.dumps({"q": query, "num": 5})
+        headers = {'X-API-KEY': api_key, 'Content-Type': 'application/json'}
+        response = requests.post(url, headers=headers, data=payload, timeout=10)
+        data = response.json()
+
+        results = []
+        links: list[str] = []
+        for item in data.get("organic", [])[:5]:
+            link = str(item.get("link") or "").strip()
+            if link:
+                links.append(link)
+            results.append(f"- {item.get('title')}: {item.get('snippet')} ({item.get('link')})")
+
+        if not results:
+            return f"No se encontraron resultados en web para: {query}", []
+        _market_log(f"[TOOL CALL OK] {len(results)} resultados recibidos de Serper.")
+        return "Resultados web:\n" + "\n".join(results), links
+    except Exception as e:
+        return f"Error de conexión en búsqueda web: {e}", []
+
+
 def search_live_auction_records(query: str) -> str:
     """
     Busca en internet precios reales, remates históricos y lotes activos.
@@ -86,29 +138,8 @@ def search_live_auction_records(query: str) -> str:
     EJEMPLO CORRECTO: "Iittala Ultima Thule vaso precio remate site:catawiki.com"
     EJEMPLO INCORRECTO: "¿A cuánto se vendió una pipa Captain Black?"
     """
-    _market_log(f"[TOOL CALL] Ejecutando búsqueda de mercado: '{query}'")
-    api_key = os.getenv("SERPER_API_KEY")
-    if not api_key:
-        _market_log("[TOOL CALL ERROR] SERPER_API_KEY no encontrada en variables de entorno.")
-        return "Error: SERPER_API_KEY no encontrada en variables de entorno."
-
-    try:
-        url = "https://google.serper.dev/search"
-        payload = json.dumps({"q": query, "num": 5})
-        headers = {'X-API-KEY': api_key, 'Content-Type': 'application/json'}
-        response = requests.post(url, headers=headers, data=payload, timeout=10)
-        data = response.json()
-
-        results = []
-        for item in data.get("organic", [])[:5]:
-            results.append(f"- {item.get('title')}: {item.get('snippet')} ({item.get('link')})")
-
-        if not results:
-            return f"No se encontraron resultados en web para: {query}"
-        _market_log(f"[TOOL CALL OK] {len(results)} resultados recibidos de Serper.")
-        return "Resultados web:\n" + "\n".join(results)
-    except Exception as e:
-        return f"Error de conexión en búsqueda web: {e}"
+    text, _links = _search_live_auction_records_with_urls(query)
+    return text
 
 
 class MarketIntelligenceAgent:
@@ -131,9 +162,11 @@ class MarketIntelligenceAgent:
         self._finops_tokens_out = 0
         self._executed_queries: list[str] = []
         self._serper_time_ms: int = 0
+        self._observed_serper_urls: dict[str, str] = {}
 
     def reset_api_metrics(self) -> None:
         self._api_metrics_buffer = []
+        self._observed_serper_urls = {}
 
     def drain_api_metrics(self) -> list[str]:
         lines = list(self._api_metrics_buffer or [])
@@ -160,6 +193,7 @@ class MarketIntelligenceAgent:
         self._finops_tokens_out = 0
         self._executed_queries = []
         self._serper_time_ms = 0
+        self._observed_serper_urls = {}
         resolved_email = (user_email or "").strip() or None
         if not resolved_email and isinstance(prior_market_report, dict):
             resolved_email = (prior_market_report.get("user_email") or "").strip() or None
@@ -195,6 +229,7 @@ class MarketIntelligenceAgent:
                 return self._fallback_report(internal_seed, web_market_context)
 
             self.reset_api_metrics()
+            self._register_context_urls(web_market_context)
             resolution_header = ""
             if (expert_resolution_directive or "").strip():
                 resolution_header = f"{expert_resolution_directive.strip()}\n\n"
@@ -217,6 +252,7 @@ class MarketIntelligenceAgent:
             f"{WEB_RAG_QUALITY_DIRECTIVE}\n\n"
             f"{MARKET_CASCADE_STRATEGY_DIRECTIVE}\n\n"
             f"{MARKET_PRICE_ANCHOR_DIRECTIVE}\n\n"
+            f"{MARKET_HONESTY_AND_COVERAGE_DIRECTIVE}\n\n"
             f"{MARKET_FORENSIC_HYPOTHESIS_ALIGNMENT_DIRECTIVE}\n\n"
             f"{MARKET_QUOTED_GEM_ASSETS_FORMULA_DIRECTIVE}\n\n"
             f"{STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE}\n\n"
@@ -256,6 +292,7 @@ class MarketIntelligenceAgent:
                 return self._fallback_report(internal_seed, web_market_context)
 
             report = MarketValuationReport.model_validate(json.loads(_strip_json_fence(raw)))
+            report = self._sanitize_comparable_urls(report)
             if self._api_metrics_buffer:
                 trail = append_api_metrics_lines(report.global_audit_trail, list(self._api_metrics_buffer))
                 report = report.model_copy(update={"global_audit_trail": trail})
@@ -295,6 +332,37 @@ class MarketIntelligenceAgent:
                 web_market_context,
             )
 
+    def _remember_observed_url(self, url: str, *, overwrite: bool = False) -> None:
+        canonical = str(url or "").strip().rstrip(".,);")
+        key = _normalize_url_key(canonical)
+        if not key:
+            return
+        if overwrite or key not in self._observed_serper_urls:
+            self._observed_serper_urls[key] = canonical
+
+    def _register_context_urls(self, web_market_context: str) -> None:
+        for match in _HTTP_URL_RE.findall(str(web_market_context or "")):
+            self._remember_observed_url(match, overwrite=False)
+
+    def _sanitize_comparable_urls(self, report: MarketValuationReport) -> MarketValuationReport:
+        cleaned = []
+        trail = list(report.global_audit_trail or [])
+        for comp in report.external_comparables or []:
+            url = str(comp.url or "").strip()
+            if not url:
+                cleaned.append(comp)
+                continue
+            key = _normalize_url_key(url)
+            canonical = self._observed_serper_urls.get(key) if key else None
+            if canonical:
+                cleaned.append(comp.model_copy(update={"url": canonical}))
+                continue
+            cleaned.append(comp.model_copy(update={"url": ""}))
+            trail.append(
+                f"[URL_GUARD] Enlace descartado por no coincidir con resultados reales de Serper: {url}"
+            )
+        return report.model_copy(update={"external_comparables": cleaned, "global_audit_trail": trail})
+
     def _wrap_search_tool(self, case_id: str, user_email: str | None):
         def search_tool_bound(query: str) -> str:
             self._tool_calls_count += 1
@@ -303,8 +371,10 @@ class MarketIntelligenceAgent:
                 self._executed_queries.append(q)
             try:
                 t_serper = time.perf_counter()
-                result = search_live_auction_records(query)
+                result, links = _search_live_auction_records_with_urls(query)
                 self._serper_time_ms += int((time.perf_counter() - t_serper) * 1000)
+                for link in links:
+                    self._remember_observed_url(link, overwrite=True)
             except Exception as exc:
                 create_system_alert(
                     alert_type="TOOL_CALL_ERROR",

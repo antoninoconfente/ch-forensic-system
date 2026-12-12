@@ -935,6 +935,89 @@ class TaxonomyGuess(BaseModel):
         return normalize_snake_key(value)
 
 
+_MATCH_TIERS = {"", "EXACT_MATCH", "CLOSE_VARIANT", "CATEGORY_PROXY", "INSUFFICIENT_DATA"}
+_PRICE_TYPES = {"", "sold_auction", "active_listing", "catalog_estimate", "unknown"}
+_LOT_FORMATS = {"", "single_item", "complete_set", "incomplete_set", "mixed_lot", "unknown"}
+_COVERAGE_STATUSES = {
+    "",
+    "direct_comparables",
+    "close_variants_only",
+    "archive_rarity_candidate",
+    "fantasy_or_anomaly_risk",
+    "unindexed_vintage",
+}
+_MATCH_TIER_ALIASES = {
+    "EXACT": "EXACT_MATCH",
+    "EXACTMATCH": "EXACT_MATCH",
+    "CLOSE": "CLOSE_VARIANT",
+    "CLOSEVARIANT": "CLOSE_VARIANT",
+    "VARIANT": "CLOSE_VARIANT",
+    "PROXY": "CATEGORY_PROXY",
+    "CATEGORY": "CATEGORY_PROXY",
+    "CATEGORYPROXY": "CATEGORY_PROXY",
+    "INSUFFICIENT": "INSUFFICIENT_DATA",
+    "INSUFFICIENTDATA": "INSUFFICIENT_DATA",
+}
+_PRICE_TYPE_ALIASES = {
+    "sold": "sold_auction",
+    "soldauction": "sold_auction",
+    "auction": "sold_auction",
+    "remate": "sold_auction",
+    "vendido": "sold_auction",
+    "active": "active_listing",
+    "activelisting": "active_listing",
+    "listing": "active_listing",
+    "anuncio": "active_listing",
+    "catalog": "catalog_estimate",
+    "catalogestimate": "catalog_estimate",
+    "estimate": "catalog_estimate",
+    "estimacion": "catalog_estimate",
+}
+_LOT_FORMAT_ALIASES = {
+    "single": "single_item",
+    "singleitem": "single_item",
+    "item": "single_item",
+    "pieza": "single_item",
+    "complete": "complete_set",
+    "completeset": "complete_set",
+    "set": "complete_set",
+    "conjunto": "complete_set",
+    "incomplete": "incomplete_set",
+    "incompleteset": "incomplete_set",
+    "mixed": "mixed_lot",
+    "mixedlot": "mixed_lot",
+}
+
+
+def _enum_token(value: object, *, uppercase: bool = False) -> str:
+    text = re.sub(r"[\s\-]+", "_", str(value or "").strip())
+    text = re.sub(r"[^A-Za-z0-9_]+", "", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+    if not text:
+        return ""
+    return text.upper() if uppercase else text.lower()
+
+
+def _coerce_closed_enum(
+    value: object,
+    allowed: set[str],
+    aliases: dict[str, str],
+    *,
+    uppercase: bool = False,
+    unknown_fallback: str = "",
+) -> str:
+    token = _enum_token(value, uppercase=uppercase)
+    if not token:
+        return ""
+    if token in allowed:
+        return token
+    compact = token.replace("_", "")
+    mapped = aliases.get(compact)
+    if mapped in allowed:
+        return mapped
+    return unknown_fallback
+
+
 class MarketComparable(BaseModel):
     model_config = LLM_RESPONSE_CONFIG
 
@@ -943,6 +1026,59 @@ class MarketComparable(BaseModel):
     price_estimate: str = Field(default="", description="Precio o banda en prosa (ej. ~12.500 EUR).")
     similarity_or_relevance: str = Field(default="", description="Por qué es comparable en prosa.")
     notes: str = Field(default="", description="Notas adicionales en prosa.")
+    url: str = Field(
+        default="",
+        description="URL literal verificada del lote o anuncio, o vacío si no existe.",
+    )
+    match_tier: Literal["", "EXACT_MATCH", "CLOSE_VARIANT", "CATEGORY_PROXY", "INSUFFICIENT_DATA"] = Field(
+        default="",
+        description="Nivel honesto de coincidencia con la pieza peritada.",
+    )
+    price_type: Literal["", "sold_auction", "active_listing", "catalog_estimate", "unknown"] = Field(
+        default="",
+        description="Naturaleza del precio: remate vendido, anuncio activo o estimación de catálogo.",
+    )
+    lot_format: Literal["", "single_item", "complete_set", "incomplete_set", "mixed_lot", "unknown"] = Field(
+        default="",
+        description="Formato del lote comparable frente a la pieza analizada.",
+    )
+    what_matches: str = Field(
+        default="",
+        description="Elementos que sí coinciden con la pieza peritada.",
+    )
+    what_differs: str = Field(
+        default="",
+        description="Diferencias clave respecto a la pieza peritada (patrón, nº de piezas, época, estado, firma).",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_comparable_honesty(cls, data):
+        if not isinstance(data, dict):
+            return data
+        if not str(data.get("url") or "").strip() and str(data.get("link") or "").strip():
+            data["url"] = str(data.get("link")).strip()
+        data.pop("link", None)
+        data["match_tier"] = _coerce_closed_enum(
+            data.get("match_tier"),
+            _MATCH_TIERS,
+            _MATCH_TIER_ALIASES,
+            uppercase=True,
+            unknown_fallback="",
+        )
+        data["price_type"] = _coerce_closed_enum(
+            data.get("price_type"),
+            _PRICE_TYPES,
+            _PRICE_TYPE_ALIASES,
+            unknown_fallback="unknown" if _enum_token(data.get("price_type")) else "",
+        )
+        data["lot_format"] = _coerce_closed_enum(
+            data.get("lot_format"),
+            _LOT_FORMATS,
+            _LOT_FORMAT_ALIASES,
+            unknown_fallback="unknown" if _enum_token(data.get("lot_format")) else "",
+        )
+        return data
 
 
 class MarketValuationReport(BaseModel):
@@ -1003,6 +1139,21 @@ class MarketValuationReport(BaseModel):
         ),
     )
     pricing_rationale: str = ""
+    market_coverage_status: Literal[
+        "",
+        "direct_comparables",
+        "close_variants_only",
+        "archive_rarity_candidate",
+        "fantasy_or_anomaly_risk",
+        "unindexed_vintage",
+    ] = Field(
+        default="",
+        description="Diagnóstico de cobertura de mercado cruzado con el informe forense.",
+    )
+    market_coverage_note: str = Field(
+        default="",
+        description="Explicación breve y honesta de la cobertura encontrada y su cruce con autenticidad/anomalías forenses.",
+    )
     global_audit_trail: list[str] = Field(
         default_factory=list,
         description="CAJA NEGRA: Documenta aquí todas tus decisiones técnicas y de mercado.",
@@ -1049,6 +1200,13 @@ class MarketValuationReport(BaseModel):
             canon_empty = canon_raw is None or canon_raw == "" or str(canon_raw).strip() == ""
             if not alias_empty and canon_empty:
                 data[canonical] = alias_raw
+        coverage = _coerce_closed_enum(
+            data.get("market_coverage_status"),
+            _COVERAGE_STATUSES,
+            {},
+            unknown_fallback="",
+        )
+        data["market_coverage_status"] = coverage
         return data
 
     @field_validator(
