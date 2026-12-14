@@ -733,6 +733,7 @@ def render_admin_blackbox(audit_trail: list[str] | None = None) -> None:
 def mount_admin_xray_dialog(
     expediente: dict | None = None,
     audit_trail: list[str] | None = None,
+    expediente_loader: Callable[[], dict | None] | None = None,
 ):
     """Modal flotante con caja negra (compatible con vistas anidadas en column)."""
     if not xray_audit_visible():
@@ -740,39 +741,60 @@ def mount_admin_xray_dialog(
 
     from utils.audit_trail import get_full_audit_trail
 
-    if expediente is not None:
-        trail = get_full_audit_trail(expediente)
-    else:
-        trail = list(audit_trail or [])
-    entries = normalized_audit_trail_chronological(trail, newest_first=True)
-    market = {}
-    if isinstance(expediente, dict):
-        market = expediente.get("market_valuation_report")
-        if not isinstance(market, dict):
-            market = {}
     with ui.dialog() as dialog, ui.card().classes(
         "bg-grey-9 text-green-400 font-mono w-full max-w-2xl"
     ).style("max-height: 88vh"):
         ui.label("🕵️ MODO AUDITOR: CAJA NEGRA").classes("text-xl font-bold mb-2")
-        if market:
-            cur = str(market.get("currency") or "EUR").strip()
-            band = format_valuation_band(
-                market.get("estimated_value_low") or market.get("valuation_low"),
-                market.get("estimated_value_high") or market.get("valuation_high"),
-                currency=cur,
-            )
-            ui.label(f"Banda MoE (mercado secundario): {band}").classes("text-sm text-green-300 mb-2")
-        ui.label("Orden: más reciente arriba").classes("text-caption text-grey-5 mb-4")
-        with ui.scroll_area().classes("w-full").style("max-height: 60vh"):
-            with ui.column().classes("w-full gap-2 pr-2"):
-                if not entries:
-                    ui.label("Sin entradas de auditoría en este expediente.").classes(
-                        "text-grey-5"
-                    )
-                else:
-                    for index, entry in enumerate(entries, start=1):
-                        ui.label(f"#{index:02d}  {entry}").classes("mb-2 text-body2")
+
+        @ui.refreshable
+        def _render_body() -> None:
+            current = expediente
+            if expediente_loader is not None:
+                try:
+                    loaded = expediente_loader()
+                except Exception:
+                    loaded = None
+                if isinstance(loaded, dict):
+                    current = loaded
+            if isinstance(current, dict):
+                trail = get_full_audit_trail(current)
+            else:
+                trail = list(audit_trail or [])
+            entries = normalized_audit_trail_chronological(trail, newest_first=True)
+            market = current.get("market_valuation_report") if isinstance(current, dict) else {}
+            if not isinstance(market, dict):
+                market = {}
+            if market:
+                cur = str(market.get("currency") or "EUR").strip()
+                band = format_valuation_band(
+                    market.get("estimated_value_low") or market.get("valuation_low"),
+                    market.get("estimated_value_high") or market.get("valuation_high"),
+                    currency=cur,
+                )
+                ui.label(f"Banda MoE (mercado secundario): {band}").classes("text-sm text-green-300 mb-2")
+            ui.label("Orden: más reciente arriba").classes("text-caption text-grey-5 mb-4")
+            with ui.scroll_area().classes("w-full").style("max-height: 60vh"):
+                with ui.column().classes("w-full gap-2 pr-2"):
+                    if not entries:
+                        ui.label("Sin entradas de auditoría en este expediente.").classes(
+                            "text-grey-5"
+                        )
+                    else:
+                        for index, entry in enumerate(entries, start=1):
+                            ui.label(f"#{index:02d}  {entry}").classes("mb-2 text-body2")
+
+        _render_body()
         ui.button("Cerrar", on_click=dialog.close).classes("mt-4")
+
+    native_open = dialog.open
+
+    def open_fresh(*args, **kwargs):
+        _render_body.refresh()
+        return native_open(*args, **kwargs)
+
+    dialog.open = open_fresh
+    dialog.open_fresh = open_fresh
+    dialog.on("before-show", lambda _event: _render_body.refresh())
     return dialog
 
 

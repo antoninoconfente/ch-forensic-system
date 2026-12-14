@@ -549,6 +549,11 @@ def _build_autosave_payload(
         "lens_visual_context": investigation.get("lens_visual_context")
         or draft_extras.get("lens_visual_context")
         or "",
+        "lens_visual_matches": list(
+            investigation.get("lens_visual_matches")
+            or draft_extras.get("lens_visual_matches")
+            or []
+        ),
         "lens_analyzed_paths": list(
             investigation.get("lens_analyzed_paths")
             or draft_extras.get("lens_analyzed_paths")
@@ -638,6 +643,7 @@ def _metadata_from_case(case: Case) -> dict:
         "max_price": dossier.get("max_price"),
         "resolved_audit_trail": dossier.get("resolved_audit_trail") or [],
         "lens_visual_context": dossier.get("lens_visual_context") or "",
+        "lens_visual_matches": dossier.get("lens_visual_matches") or [],
         "lens_analyzed_paths": dossier.get("lens_analyzed_paths") or [],
     }
 
@@ -697,6 +703,7 @@ def persist_cloud_case(
         "max_price": meta.get("max_price"),
         "resolved_audit_trail": meta.get("resolved_audit_trail") or [],
         "lens_visual_context": meta.get("lens_visual_context") or "",
+        "lens_visual_matches": list(meta.get("lens_visual_matches") or []),
         "lens_analyzed_paths": list(meta.get("lens_analyzed_paths") or []),
     }
     columns = _gemology_columns(gem_block)
@@ -707,6 +714,8 @@ def persist_cloud_case(
         prior = get_case_expedient_metadata(case_id) if case_id else {}
         if not raw_json["_dossier"].get("lens_visual_context"):
             raw_json["_dossier"]["lens_visual_context"] = prior.get("lens_visual_context") or ""
+        if not raw_json["_dossier"].get("lens_visual_matches"):
+            raw_json["_dossier"]["lens_visual_matches"] = list(prior.get("lens_visual_matches") or [])
         if not raw_json["_dossier"].get("lens_analyzed_paths"):
             raw_json["_dossier"]["lens_analyzed_paths"] = list(prior.get("lens_analyzed_paths") or [])
         raw_json["_dossier"]["resolved_audit_trail"] = merge_resolved_audit_trail(
@@ -924,6 +933,7 @@ def append_expert_evidence_and_recalculate(
             "resolved_questions": stored.get("resolved_questions") or [],
             "status": stored.get("status"),
             "lens_visual_context": stored.get("lens_visual_context") or "",
+            "lens_visual_matches": list(stored.get("lens_visual_matches") or []),
             "lens_analyzed_paths": stored.get("lens_analyzed_paths") or [],
         },
     )
@@ -935,6 +945,9 @@ def append_expert_evidence_and_recalculate(
     stored["dictamen_text"] = updated
     extras = investigation.get("draft_extras") or {}
     stored["lens_visual_context"] = extras.get("lens_visual_context") or stored.get("lens_visual_context") or ""
+    stored["lens_visual_matches"] = list(
+        extras.get("lens_visual_matches") or stored.get("lens_visual_matches") or []
+    )
     stored["lens_analyzed_paths"] = list(
         extras.get("lens_analyzed_paths") or stored.get("lens_analyzed_paths") or []
     )
@@ -1143,6 +1156,7 @@ def commit_ficha_answers(
             "resolved_audit_trail": stored.get("resolved_audit_trail") or [],
             "status": stored.get("status"),
             "lens_visual_context": stored.get("lens_visual_context") or "",
+            "lens_visual_matches": list(stored.get("lens_visual_matches") or []),
             "lens_analyzed_paths": stored.get("lens_analyzed_paths") or [],
         },
     )
@@ -1153,6 +1167,9 @@ def commit_ficha_answers(
     stored["dictamen_text"] = updated
     extras = investigation.get("draft_extras") or {}
     stored["lens_visual_context"] = extras.get("lens_visual_context") or stored.get("lens_visual_context") or ""
+    stored["lens_visual_matches"] = list(
+        extras.get("lens_visual_matches") or stored.get("lens_visual_matches") or []
+    )
     stored["lens_analyzed_paths"] = list(
         extras.get("lens_analyzed_paths") or stored.get("lens_analyzed_paths") or []
     )
@@ -1970,7 +1987,18 @@ def index_page():
             if not seeded_gem.get("_user_saved"):
                 seeded_gem["applies"] = False
 
-        xray_dialog = mount_admin_xray_dialog(expediente=discipline_ctx)
+        def _auditor_expediente_loader() -> dict:
+            live = get_case_view_model(case_id) or _DRAFT_CASES.get(case_id) or case_metadata or {}
+            text = dictamen_text
+            latest = state.get("last_dictamen")
+            if latest and state.get("selected_case_id") == case_id:
+                text = renumber_markdown_headers(str(latest))
+            return {**live, "dictamen_text": text}
+
+        xray_dialog = mount_admin_xray_dialog(
+            expediente=discipline_ctx,
+            expediente_loader=_auditor_expediente_loader,
+        )
 
         render_top_bar(f"REF // {case_id}")
 
@@ -1996,9 +2024,13 @@ def index_page():
 
             with ui.row().classes("items-end gap-8 flex-wrap"):
                 if xray_dialog:
+                    def _open_auditor() -> None:
+                        opener = getattr(xray_dialog, "open_fresh", None) or xray_dialog.open
+                        opener()
+
                     ui.button(
                         "🔍 Modo Auditor",
-                        on_click=xray_dialog.open,
+                        on_click=_open_auditor,
                     ).props("outline size=sm").classes(
                         "font-mono text-[10px] tracking-wider"
                     )
