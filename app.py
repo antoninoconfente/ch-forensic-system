@@ -2502,7 +2502,7 @@ def index_page():
                                 ficha.get("context_notes") or ficha.get("intake_notes") or real_title
                             ) + "\n\n" + JEWELRY_RIGOR_INSTRUCTIONS
                             allow_net = case_id not in _DRAFT_CASES
-                            scratch, _ = _scratch_case_folder(
+                            scratch, scratch_images = _scratch_case_folder(
                                 case_id,
                                 dictamen_text,
                                 evidence_paths,
@@ -2522,6 +2522,7 @@ def index_page():
                                 legacy_agent=agent,
                                 force_bypass=force_bypass,
                                 user_email=current_email,
+                                evidence_image_paths=scratch_images,
                             )
                             notify_ai_errors(result.get("ai_connection_errors"))
                             if result.get("rfi_paused"):

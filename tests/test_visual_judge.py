@@ -370,6 +370,8 @@ def test_recalc_evidence_images_recurse_then_fall_back_to_metadata(tmp_path):
 
     empty = tmp_path / "vacio"
     empty.mkdir()
+    local_photo = tmp_path / "suelta.jpg"
+    local_photo.write_bytes(b"jpeg")
     fallback = _resolve_recalc_evidence_images(
         str(empty),
         {
@@ -378,13 +380,13 @@ def test_recalc_evidence_images_recurse_then_fall_back_to_metadata(tmp_path):
                 {"url": "https://cdn.example/2.jpg"},
                 "https://cdn.example/1.jpg",
             ],
-            "image_path": "/tmp/local.jpg",
+            "image_path": str(local_photo),
         },
     )
     assert fallback == [
         "https://cdn.example/1.jpg",
         "https://cdn.example/2.jpg",
-        "/tmp/local.jpg",
+        str(local_photo),
     ]
 
 
@@ -473,3 +475,94 @@ def test_visual_judge_uses_next_evidence_image(monkeypatch, tmp_path):
     assert seen[1] == str(good)
     assert updated[0].visual_verdict == "SIMILAR_VISUAL"
     assert any(line.startswith("[VISUAL_JUDGE]") for line in lines)
+
+
+def test_recalc_evidence_signs_storage_keys_and_prefers_cached_paths(monkeypatch, tmp_path):
+    from agents.orchestrator import _resolve_recalc_evidence_images
+
+    local_photo = tmp_path / "cache.jpg"
+    local_photo.write_bytes(b"jpeg")
+
+    def _sign(path: str, expires_in: int = 3600) -> str:
+        if "missing" in path:
+            return ""
+        return f"https://signed.example/{path}"
+
+    monkeypatch.setattr("database.client.get_signed_evidence_url", _sign)
+    empty = tmp_path / "sin-fotos"
+    empty.mkdir()
+    resolved = _resolve_recalc_evidence_images(
+        str(empty),
+        {
+            "evidence_urls": [
+                "cases/EXP-CH-3DF1/evidence_1.jpeg",
+                "https://cdn.example/ya.jpg",
+                str(local_photo),
+                "cases/EXP-CH-3DF1/missing.jpeg",
+            ],
+        },
+    )
+    assert resolved == [
+        "https://signed.example/cases/EXP-CH-3DF1/evidence_1.jpeg",
+        "https://cdn.example/ya.jpg",
+        str(local_photo),
+    ]
+
+    preferred = _resolve_recalc_evidence_images(
+        str(tmp_path),
+        {"evidence_urls": ["cases/EXP-CH-3DF1/evidence_1.jpeg"]},
+        preferred_paths=[str(local_photo), "https://cdn.example/cache.jpg"],
+    )
+    assert preferred == [str(local_photo), "https://cdn.example/cache.jpg"]
+
+
+def test_visual_judge_sends_up_to_three_evidence_photos(monkeypatch, tmp_path):
+    paths = []
+    for name in ("rota.jpg", "frente.jpg", "sello.jpg", "reverso.jpg", "extra.jpg"):
+        path = tmp_path / name
+        path.write_bytes(b"jpeg")
+        paths.append(str(path))
+    seen = []
+
+    def _load(source, *, max_side, quality, remote, referer=""):
+        seen.append(str(source))
+        if source.endswith("rota.jpg"):
+            return None
+        return f"bytes:{source}".encode()
+
+    monkeypatch.setattr("agents.visual_judge._load_resized_jpeg_bytes", _load)
+    monkeypatch.setattr("agents.visual_judge.log_finops_metric", lambda **_kwargs: None)
+    captured: dict = {}
+
+    class _Response:
+        text = json.dumps(
+            [{"index": 0, "visual_verdict": "SIMILAR_VISUAL", "completeness_mismatch": False, "visual_audit_note": "mismo borde"}]
+        )
+        usage_metadata = None
+
+    class _Models:
+        def generate_content(self, **kwargs):
+            captured["contents"] = kwargs["contents"]
+            return _Response()
+
+    class _Client:
+        models = _Models()
+
+    updated, _lines = run_visual_judge(
+        [_comp()],
+        evidence_image_paths=paths,
+        lens_visual_matches=[{"url": "https://www.ebay.com/itm/1", "thumbnail": "https://img.example/a.jpg"}],
+        observed_urls={},
+        handoff={"suggested_title": "Plato"},
+        client=_Client(),
+        model_name="gemini-3.8-flash",
+    )
+    labels = [item for item in captured["contents"] if isinstance(item, str) and item.startswith("FOTO DEL EXPEDIENTE")]
+    assert seen[:4] == paths[:4]
+    assert paths[4] not in seen
+    assert labels == [
+        "FOTO DEL EXPEDIENTE 1 DE 3.",
+        "FOTO DEL EXPEDIENTE 2 DE 3.",
+        "FOTO DEL EXPEDIENTE 3 DE 3.",
+    ]
+    assert updated[0].visual_verdict == "SIMILAR_VISUAL"

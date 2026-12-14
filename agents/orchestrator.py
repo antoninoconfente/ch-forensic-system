@@ -79,37 +79,61 @@ def _collect_case_folder_images(case_folder: str) -> list[str]:
     ]
 
 
-def _resolve_recalc_evidence_images(case_folder: str, metadata: dict | None) -> list[str]:
-    """Fotos locales del expediente; si no hay, URLs o rutas guardadas en metadata."""
+def _resolve_evidence_source(raw: str) -> str:
+    """Ruta local, URL http o clave de Storage firmada. Vacío si no se puede abrir."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith(("http://", "https://")):
+        return text
+    try:
+        if Path(text).is_file():
+            return text
+    except OSError:
+        return ""
+    try:
+        from database.client import get_signed_evidence_url
+
+        return str(get_signed_evidence_url(text) or "").strip()
+    except Exception:
+        return ""
+
+
+def _dedupe_evidence_sources(values) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for value in values or []:
+        if isinstance(value, dict):
+            value = value.get("url")
+        resolved = _resolve_evidence_source(str(value or ""))
+        if not resolved or resolved in seen:
+            continue
+        seen.add(resolved)
+        found.append(resolved)
+    return found
+
+
+def _resolve_recalc_evidence_images(
+    case_folder: str,
+    metadata: dict | None,
+    preferred_paths: list[str] | None = None,
+) -> list[str]:
+    """Fotos ya materializadas, luego las de la carpeta y, al final, las claves firmadas."""
+    preferred = _dedupe_evidence_sources(preferred_paths)
+    if preferred:
+        return preferred
     local = _collect_case_folder_images(case_folder)
     if local:
         return local
     meta = metadata if isinstance(metadata, dict) else {}
-    found: list[str] = []
-    seen: set[str] = set()
-
-    def _add(value: str) -> None:
-        text = str(value or "").strip()
-        if not text or text in seen:
-            return
-        seen.add(text)
-        found.append(text)
-
     raw_urls = meta.get("evidence_urls")
-    if isinstance(raw_urls, list):
-        for item in raw_urls:
-            if isinstance(item, str):
-                _add(item)
-            elif isinstance(item, dict):
-                _add(str(item.get("url") or ""))
+    values = list(raw_urls) if isinstance(raw_urls, list) else []
     image_path = meta.get("image_path")
     if isinstance(image_path, str):
-        _add(image_path)
+        values.append(image_path)
     elif isinstance(image_path, list):
-        for item in image_path:
-            if isinstance(item, str):
-                _add(item)
-    return found
+        values.extend(item for item in image_path if isinstance(item, str))
+    return _dedupe_evidence_sources(values)
 
 
 def _image_path_signature(paths: list | None) -> list[str]:
@@ -1576,6 +1600,7 @@ class ExpertCouncilOrchestrator:
         legacy_agent: LocalAIAgent | None = None,
         force_bypass: bool = False,
         user_email: str | None = None,
+        evidence_image_paths: list[str] | None = None,
     ) -> dict:
         """Recálculo parcial: tasación MoE + dictamen buyers; preserva global_audit_trail."""
         agent = legacy_agent or self.legacy_agent
@@ -1662,7 +1687,11 @@ class ExpertCouncilOrchestrator:
                 expert_entries=expert_entries,
                 forensic_handoff=market_handoff,
                 lens_visual_matches=list(metadata.get("lens_visual_matches") or []),
-                evidence_image_paths=_resolve_recalc_evidence_images(case_folder, metadata),
+                evidence_image_paths=_resolve_recalc_evidence_images(
+                    case_folder,
+                    metadata,
+                    preferred_paths=evidence_image_paths,
+                ),
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)

@@ -19,6 +19,7 @@ from agents.schemas import MarketComparable
 from database.client import log_finops_metric
 
 _MAX_CANDIDATES = 5
+_MAX_EVIDENCE_PHOTOS = 3
 _HTML_LIMIT = 64 * 1024
 _THUMB_LIMIT = int(1.5 * 1024 * 1024)
 _BROWSER_HEADERS = {
@@ -708,7 +709,7 @@ def run_visual_judge(
     for line in probe_notes:
         _vj_log(line)
 
-    main_jpeg = None
+    main_jpegs: list[bytes] = []
     for path in evidence_image_paths or []:
         candidate = str(path or "").strip()
         if not candidate:
@@ -719,11 +720,13 @@ def run_visual_judge(
             quality=85,
             remote=bool(_http_url(candidate)),
         )
-        if loaded:
-            main_jpeg = loaded
+        if not loaded:
+            continue
+        main_jpegs.append(loaded)
+        if len(main_jpegs) >= _MAX_EVIDENCE_PHOTOS:
             break
     prepared: list[tuple[int, bytes]] = []
-    if main_jpeg:
+    if main_jpegs:
         for index, thumb in enumerate(thumbs[:_MAX_CANDIDATES]):
             if not _http_url(thumb):
                 continue
@@ -739,10 +742,10 @@ def run_visual_judge(
             if jpeg:
                 prepared.append((index, jpeg))
 
-    if not main_jpeg or not prepared:
+    if not main_jpegs or not prepared:
         updated = [_unverified(comp, thumbs[index] if index < len(thumbs) else "") for index, comp in enumerate(rows)]
         resolved_count = sum(1 for thumb in thumbs[:_MAX_CANDIDATES] if _http_url(thumb))
-        if not main_jpeg:
+        if not main_jpegs:
             reason = "sin foto principal"
         else:
             reason = f"sin miniaturas descargadas (resueltas={resolved_count})"
@@ -751,11 +754,10 @@ def run_visual_judge(
         return updated, [summary, *probe_notes, final]
 
     by_index = {index: jpeg for index, jpeg in prepared}
-    contents: list = [
-        _identity_brief(handoff),
-        "FOTO PRINCIPAL DEL EXPEDIENTE.",
-        types.Part.from_bytes(data=main_jpeg, mime_type="image/jpeg"),
-    ]
+    contents: list = [_identity_brief(handoff)]
+    for pos, jpeg in enumerate(main_jpegs, start=1):
+        contents.append(f"FOTO DEL EXPEDIENTE {pos} DE {len(main_jpegs)}.")
+        contents.append(types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"))
     sent: list[int] = []
     for index, jpeg in prepared:
         sent.append(index)
@@ -773,7 +775,7 @@ def run_visual_judge(
     )
     started = time.perf_counter()
     _vj_log(
-        f"[VISUAL_JUDGE] Invocando Gemini ({model_name}) con foto principal + {len(prepared)} miniaturas..."
+        f"[VISUAL_JUDGE] Invocando Gemini ({model_name}) con {len(main_jpegs)} foto(s) del expediente + {len(prepared)} miniaturas..."
     )
     try:
         response = client.models.generate_content(
