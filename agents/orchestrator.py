@@ -72,8 +72,44 @@ def _collect_case_folder_images(case_folder: str) -> list[str]:
     if not folder.is_dir():
         return []
     allowed = {".jpg", ".jpeg", ".png", ".webp"}
-    found = [path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in allowed]
-    return [str(path) for path in sorted(found, key=lambda path: path.name.casefold())]
+    found = [path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() in allowed]
+    return [
+        str(path)
+        for path in sorted(found, key=lambda path: path.relative_to(folder).as_posix().casefold())
+    ]
+
+
+def _resolve_recalc_evidence_images(case_folder: str, metadata: dict | None) -> list[str]:
+    """Fotos locales del expediente; si no hay, URLs o rutas guardadas en metadata."""
+    local = _collect_case_folder_images(case_folder)
+    if local:
+        return local
+    meta = metadata if isinstance(metadata, dict) else {}
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: str) -> None:
+        text = str(value or "").strip()
+        if not text or text in seen:
+            return
+        seen.add(text)
+        found.append(text)
+
+    raw_urls = meta.get("evidence_urls")
+    if isinstance(raw_urls, list):
+        for item in raw_urls:
+            if isinstance(item, str):
+                _add(item)
+            elif isinstance(item, dict):
+                _add(str(item.get("url") or ""))
+    image_path = meta.get("image_path")
+    if isinstance(image_path, str):
+        _add(image_path)
+    elif isinstance(image_path, list):
+        for item in image_path:
+            if isinstance(item, str):
+                _add(item)
+    return found
 
 
 def _image_path_signature(paths: list | None) -> list[str]:
@@ -1626,7 +1662,7 @@ class ExpertCouncilOrchestrator:
                 expert_entries=expert_entries,
                 forensic_handoff=market_handoff,
                 lens_visual_matches=list(metadata.get("lens_visual_matches") or []),
-                evidence_image_paths=_collect_case_folder_images(case_folder),
+                evidence_image_paths=_resolve_recalc_evidence_images(case_folder, metadata),
             )
         except ValidationError as exc:
             _record_ai_failure(ai_connection_errors, "Validación tasación (Pydantic)", exc)

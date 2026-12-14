@@ -45,6 +45,7 @@ Ejemplo válido (un ítem):
    "what_matches": "Firma y época", "what_differs": "El lote es el juego completo"}
 PROHIBIDO: ["texto suelto", "otra cadena"] — eso invalida el informe.
 REGLA INQUEBRANTABLE DE URL: url debe ser copia literal de un enlace http o https devuelto por search_live_auction_records en esta sesión. Si no hay ese enlace exacto, deja url: "". Prohibido inventar, acortar o reconstruir URLs de memoria.
+REGLA INQUEBRANTABLE DE PRECIO: solo escribe un importe numérico en `price_estimate` si aparece literalmente en el snippet/resultado devuelto por `search_live_auction_records` o Google Lens. Si el resultado corresponde a un lote real pero el snippet no muestra precio, escribe exactamente 'Precio no visible en snippet' y NUNCA estimes ni inventes una cifra de memoria.
 """
 
 PRECEDENTS_NATURAL_LANGUAGE_DIRECTIVE = """

@@ -602,7 +602,14 @@ class MarketIntelligenceAgent:
         revised = self._restore_visual_judgement(revised, report.external_comparables)
         trail = list(revised.global_audit_trail or [])
         for line in report.global_audit_trail or []:
-            if line.startswith(("[URL_GUARD]", "[PRICE_TYPE_GUARD]", "[EXISTENCE_PIVOT]", "[VISUAL_JUDGE]")) and line not in trail:
+            if line.startswith((
+                "[URL_GUARD]",
+                "[PRICE_TYPE_GUARD]",
+                "[EXISTENCE_PIVOT]",
+                "[VISUAL_JUDGE]",
+                "[DEAD_LINK]",
+                "[PRICE_SYNC]",
+            )) and line not in trail:
                 trail.append(line)
         trail.append("[SELF_AUDIT] Auto-revisión ejecutada sobre la banda y la cobertura de mercado.")
         return revised.model_copy(update={"global_audit_trail": trail})
@@ -688,14 +695,21 @@ class MarketIntelligenceAgent:
         judged: list[MarketComparable],
     ) -> MarketValuationReport:
         prior_by_key: dict[str, MarketComparable] = {}
+        prior_by_title: dict[str, MarketComparable] = {}
         for comp in judged or []:
             key = _normalize_url_key(comp.url) or (comp.title or "").strip().casefold()
+            title_key = (comp.title or "").strip().casefold()
             if key:
                 prior_by_key[key] = comp
+            if title_key:
+                prior_by_title[title_key] = comp
         restored = []
         for comp in revised.external_comparables or []:
             key = _normalize_url_key(comp.url) or (comp.title or "").strip().casefold()
-            prior = prior_by_key.get(key)
+            title_key = (comp.title or "").strip().casefold()
+            prior = prior_by_key.get(key) if key else None
+            if prior is None and title_key:
+                prior = prior_by_title.get(title_key)
             if prior is None or not (prior.visual_verdict or prior.thumbnail_url):
                 restored.append(comp)
                 continue
@@ -708,6 +722,12 @@ class MarketIntelligenceAgent:
             if prior.visual_verdict in {"EXACT_VISUAL", "VISUAL_MISMATCH"}:
                 update["match_tier"] = prior.match_tier
             if prior.visual_verdict == "VISUAL_MISMATCH" or prior.visual_completeness_mismatch:
+                update["what_differs"] = prior.what_differs
+            if "enlace original inaccesible o expirado" in (prior.what_differs or "").casefold():
+                update["url"] = ""
+                update["thumbnail_url"] = ""
+                update["visual_verdict"] = "UNVERIFIED"
+                update["match_tier"] = "INSUFFICIENT_DATA"
                 update["what_differs"] = prior.what_differs
             restored.append(comp.model_copy(update=update))
         return revised.model_copy(update={"external_comparables": restored})
