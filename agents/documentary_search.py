@@ -1,4 +1,4 @@
-"""Buscador documental forense en 4 etapas: plan → embudo → lector → juez."""
+"""Buscador documental forense universal: plan dual → embudo abierto → lector → juez."""
 
 from __future__ import annotations
 
@@ -19,10 +19,12 @@ from agents.schemas import DocumentaryReference, ForensicReport
 from database.client import log_finops_metric
 
 _JUDGE_MODEL = "gemini-2.5-flash"
-_MAX_CANDIDATES = 5
+_MAX_CANDIDATES = 8
 _MAX_HTML_BYTES = 180_000
 _EXCERPT_CHARS = 2400
 _QUOTE_MAX = 220
+_MAX_LENS_CANDIDATES = 2
+_MAX_SERPER_TRACKS = 6
 
 _BROWSER_HEADERS = {
     "User-Agent": (
@@ -128,6 +130,7 @@ _OPEN_EXCLUSIONS = (
 )
 _REF_TYPES = {"official_catalog", "museum_archive", "pattern_catalog", "hallmark_registry"}
 _SCOPE_RANK = {"object_proof": 0, "hallmark_proof": 1}
+_JUDGE_LIST_KEYS = ("verdicts", "results", "items", "candidates", "evaluations")
 
 
 def _doc_log(message: str) -> None:
@@ -150,7 +153,6 @@ def _is_root_documentary_path(path: str) -> bool:
     cleaned = (path or "").strip("/").lower()
     if cleaned in _ROOT_PATH_TOKENS:
         return True
-    # Single locale segment like /en/ or /fr-fr/
     parts = [part for part in cleaned.split("/") if part]
     return len(parts) == 1 and parts[0] in _ROOT_PATH_TOKENS
 
@@ -247,7 +249,10 @@ def _gemini_json(
         response = client.models.generate_content(
             model=_JUDGE_MODEL,
             contents=prompt,
-            config=types.GenerateContentConfig(temperature=temperature),
+            config=types.GenerateContentConfig(
+                temperature=temperature,
+                response_mime_type="application/json",
+            ),
         )
         elapsed = int((time.perf_counter() - started) * 1000)
         usage = getattr(response, "usage_metadata", None)
@@ -267,7 +272,11 @@ def _gemini_json(
             )
         except Exception:
             pass
-        return _parse_json_payload(getattr(response, "text", "") or "")
+        raw_text = getattr(response, "text", "") or ""
+        parsed = _parse_json_payload(raw_text)
+        if parsed is None:
+            _doc_log(f"[DOC_REF] JSON inválido en {operation_type}: {raw_text[:280]!r}")
+        return parsed
     except Exception as exc:
         _doc_log(f"[DOC_REF] Gemini ({operation_type}) falló: {exc}")
         return None
@@ -278,14 +287,14 @@ def _fallback_query_plan(forensic: dict) -> tuple[str, str]:
     signal_text = " ".join(str(item or "") for item in signals if not isinstance(item, dict))
     title = str(forensic.get("suggested_title") or "").strip()
     category = str(forensic.get("category_name") or "").strip()
-    object_bits = _clean_query_text(f"{title} {category} catalogue").split()
-    hallmark_bits = _clean_query_text(f"{signal_text} {title} mark hallmark").split()
+    object_bits = _clean_query_text(f"{title} {category} catalogue archive design").split()
+    hallmark_bits = _clean_query_text(f"{signal_text} {title} designer archive museum").split()
     object_query = " ".join(object_bits[:10])
     hallmark_query = " ".join(hallmark_bits[:12])
     if not object_query:
         object_query = title or category
     if not hallmark_query:
-        hallmark_query = f"{title} mark".strip()
+        hallmark_query = f"{title} archive museum".strip()
     return object_query.strip(), hallmark_query.strip()
 
 
@@ -315,13 +324,18 @@ def _plan_documentary_queries(
         serial = forensic.get("serial_decoding") if isinstance(forensic.get("serial_decoding"), dict) else {}
         signals = forensic.get("authenticity_signals") or []
         prompt = (
-            "Eres un perito documental. Formula exactamente 2 consultas de búsqueda web "
-            "quirúrgicas (sin palabras de precio, subasta ni marketplace). "
-            "Devuelve SOLO JSON válido:\n"
+            "Eres un perito documental universal (relojería, porcelana, vidrio, metalistería, "
+            "óptica, joyería u objeto singular). Formula exactamente 2 consultas de búsqueda web "
+            "quirúrgicas y ABIERTAS (sin operadores site: inventados, sin palabras de precio, "
+            "subasta ni marketplace). Devuelve SOLO JSON válido:\n"
             '{"object_query":"...","hallmark_query":"..."}\n'
-            "- object_query: catálogo oficial, ficha de museo o patrón/calibre del objeto "
-            "(idioma técnico de la manufactura; puedes usar catalogue o filetype:pdf si aplica).\n"
-            "- hallmark_query: punzón, sello, número de serie o transición histórica exacta.\n\n"
+            "- object_query: ficha oficial del fabricante, archivo del diseñador, museo o catálogo "
+            "de colección/referencia en el idioma técnico original de la manufactura o en inglés "
+            '(ej. "Iittala" "Ultima Thule" "Tapio Wirkkala" glass design archive OR catalogue).\n'
+            "- hallmark_query: si hay punzón, sello, número de serie, patente o transición histórica "
+            "de taller, orienta la consulta a documentar exactamente esa marca/sello; si NO hay "
+            "punzón ni serie visible, formula una segunda vía complementaria de archivo/museo/"
+            "diseñador (sin forzar palabras de punzón inexistentes).\n\n"
             f"suggested_title: {forensic.get('suggested_title') or ''}\n"
             f"category_name: {forensic.get('category_name') or ''}\n"
             f"authenticity_signals: {signals}\n"
@@ -353,41 +367,6 @@ def _plan_documentary_queries(
     object_query, hallmark_query = _fallback_query_plan(forensic)
     traces.append(f"[DOC_REF] Plan dual fallback: A={object_query!r} · B={hallmark_query!r}")
     return object_query, hallmark_query, traces
-
-
-def _discipline_domain_filter(forensic: dict) -> str:
-    blob = " ".join(
-        str(forensic.get(key) or "")
-        for key in ("taxonomy_key", "category_name", "technical_summary", "item_type")
-    ).casefold()
-    if any(token in blob for token in ("reloj", "watch", "horolog", "calibre")):
-        return (
-            "(site:mikrolisk.de OR site:ranfft.de OR site:watch-wiki.net OR "
-            "site:archive.org OR site:metmuseum.org OR site:collections.vam.ac.uk)"
-        )
-    if any(
-        token in blob
-        for token in ("porcel", "ceramic", "limoges", "loza", "faience", "gres")
-    ):
-        return (
-            "(site:porcelainmarksandmore.com OR site:infofaience.com OR "
-            "site:themarksproject.org OR site:pop.culture.gouv.fr OR site:madparis.fr OR "
-            "site:collections.vam.ac.uk OR site:metmuseum.org)"
-        )
-    if any(
-        token in blob
-        for token in ("joyer", "jewel", "plata", "silver", "oro", "gold", "gem")
-    ):
-        return (
-            "(site:925-1000.com OR site:silvercollection.it OR site:hallmarkresearch.com OR "
-            "site:langantiques.com OR site:pop.culture.gouv.fr OR "
-            "site:collections.vam.ac.uk OR site:metmuseum.org)"
-        )
-    return (
-        "(site:metmuseum.org OR site:collections.vam.ac.uk OR site:britishmuseum.org OR "
-        "site:pop.culture.gouv.fr OR site:europeana.eu OR site:madparis.fr OR "
-        "site:rijksmuseum.nl)"
-    )
 
 
 def _serper_documentary_search(
@@ -481,7 +460,7 @@ def _fetch_documentary_excerpt(url: str) -> tuple[str, str]:
                 return "dead", ""
             return "ok", excerpt
     except requests.exceptions.Timeout:
-        return "dead", ""
+        return "blocked_snippet_only", ""
     except requests.exceptions.ConnectionError:
         return "dead", ""
     except Exception:
@@ -517,6 +496,24 @@ def _candidate_shell(
     }
 
 
+def _pick_diverse(rows: list[dict], limit: int, *, seen_keys: set[str], seen_hosts: set[str]) -> list[dict]:
+    picked: list[dict] = []
+    for allow_repeat in (False, True):
+        for item in rows:
+            if len(picked) >= limit:
+                return picked
+            if item["key"] in seen_keys:
+                continue
+            if item["host"] in seen_hosts and not allow_repeat:
+                continue
+            picked.append(item)
+            seen_keys.add(item["key"])
+            seen_hosts.add(item["host"])
+        if len(picked) >= limit:
+            break
+    return picked
+
+
 def _collect_candidates(
     forensic: dict,
     *,
@@ -526,40 +523,57 @@ def _collect_candidates(
     case_id: str | None,
     user_email: str | None,
 ) -> tuple[list[dict], list[str], int]:
+    """Lens nunca bloquea Serper: Pista A/B siempre se ejecutan en abierto."""
+    del forensic  # universal funnel; no discipline routing
     traces: list[str] = []
-    by_key: dict[str, dict] = {}
     serper_calls = 0
 
-    def _add(row: dict | None) -> None:
-        if not row:
-            return
-        previous = by_key.get(row["key"])
-        if previous is None or row["level"] < previous["level"]:
-            by_key[row["key"]] = row
-
+    lens_rows: list[dict] = []
+    lens_keys: set[str] = set()
     for match in lens_visual_matches or []:
         if not isinstance(match, dict):
             continue
-        _add(
-            _candidate_shell(
-                url=str(match.get("url") or "").strip(),
-                title=str(match.get("title") or "").strip(),
-                snippet=str(match.get("snippet") or "").strip(),
-                source_name=str(match.get("source") or "").strip(),
-                origin="lens",
-                level=0,
-            )
+        row = _candidate_shell(
+            url=str(match.get("url") or "").strip(),
+            title=str(match.get("title") or "").strip(),
+            snippet=str(match.get("snippet") or "").strip(),
+            source_name=str(match.get("source") or "").strip(),
+            origin="lens",
+            level=0,
         )
+        if not row or row["key"] in lens_keys:
+            continue
+        lens_keys.add(row["key"])
+        lens_rows.append(row)
 
-    domain_filter = _discipline_domain_filter(forensic)
-    level1_seed = hallmark_query or object_query
-    if level1_seed and len(by_key) < _MAX_CANDIDATES:
-        query = f"{level1_seed} {domain_filter}".strip()
-        organic = _serper_documentary_search(query, case_id=case_id, user_email=user_email)
+    serper_by_key: dict[str, dict] = {}
+
+    def _add_serper(row: dict | None) -> None:
+        if not row:
+            return
+        previous = serper_by_key.get(row["key"])
+        if previous is None or row["level"] < previous["level"]:
+            serper_by_key[row["key"]] = row
+
+    tracks: list[tuple[str, str]] = []
+    if object_query:
+        tracks.append(("A", object_query))
+    if (
+        hallmark_query
+        and hallmark_query.casefold() != (object_query or "").casefold()
+    ):
+        tracks.append(("B", hallmark_query))
+
+    for label, query in tracks[:2]:
+        open_query = f"{query} {_OPEN_EXCLUSIONS}".strip()
+        organic = _serper_documentary_search(
+            open_query, case_id=case_id, user_email=user_email
+        )
         serper_calls += 1
-        traces.append(f"[DOC_REF] Nivel 1 repositorios: {query}")
+        traces.append(f"[DOC_REF] Pista {label}: {open_query} -> {len(organic)} resultados")
+        _doc_log(f"[DOC_REF] Pista {label}: {open_query} -> {len(organic)} resultados")
         for item in organic:
-            _add(
+            _add_serper(
                 _candidate_shell(
                     url=str(item.get("link") or "").strip(),
                     title=str(item.get("title") or "").strip(),
@@ -570,48 +584,28 @@ def _collect_candidates(
                 )
             )
 
-    if len(by_key) < _MAX_CANDIDATES:
-        for label, query in (
-            ("hallmark", hallmark_query),
-            ("object", object_query),
-        ):
-            if not query or serper_calls >= 3 or len(by_key) >= _MAX_CANDIDATES:
-                break
-            open_query = f"{query} {_OPEN_EXCLUSIONS}".strip()
-            organic = _serper_documentary_search(
-                open_query, case_id=case_id, user_email=user_email
-            )
-            serper_calls += 1
-            traces.append(f"[DOC_REF] Nivel 2 abierta ({label}): {open_query}")
-            for item in organic:
-                _add(
-                    _candidate_shell(
-                        url=str(item.get("link") or "").strip(),
-                        title=str(item.get("title") or "").strip(),
-                        snippet=str(item.get("snippet") or "").strip(),
-                        source_name=_host(str(item.get("link") or "")),
-                        origin="serper_doc",
-                        level=2,
-                    )
-                )
-
-    ordered = sorted(
-        by_key.values(),
+    serper_rows = sorted(
+        serper_by_key.values(),
         key=lambda item: (item["level"], item["host"], item["url"]),
     )
-    # Prefer variety of hosts, prioritize level 1
-    picked: list[dict] = []
+    seen_keys: set[str] = set()
     seen_hosts: set[str] = set()
-    for allow_repeat in (False, True):
-        for item in ordered:
-            if len(picked) >= _MAX_CANDIDATES:
-                break
-            if item["host"] in seen_hosts and not allow_repeat:
-                continue
-            picked.append(item)
-            seen_hosts.add(item["host"])
-        if len(picked) >= _MAX_CANDIDATES:
-            break
+    picked = _pick_diverse(
+        serper_rows,
+        min(_MAX_SERPER_TRACKS, _MAX_CANDIDATES),
+        seen_keys=seen_keys,
+        seen_hosts=seen_hosts,
+    )
+    remaining = _MAX_CANDIDATES - len(picked)
+    if remaining > 0 and lens_rows:
+        picked.extend(
+            _pick_diverse(
+                lens_rows,
+                min(_MAX_LENS_CANDIDATES, remaining),
+                seen_keys=seen_keys,
+                seen_hosts=seen_hosts,
+            )
+        )
     return picked[:_MAX_CANDIDATES], traces, serper_calls
 
 
@@ -624,6 +618,9 @@ def _enrich_with_excerpts(candidates: list[dict]) -> list[dict]:
         row["excerpt"] = excerpt
         if status == "dead":
             _doc_log(f"[DOC_REF] Candidato muerto descartado: {row['url']}")
+            continue
+        if status == "blocked_snippet_only" and not str(row.get("snippet") or "").strip():
+            _doc_log(f"[DOC_REF] Timeout/bloqueo sin snippet descartado: {row['url']}")
             continue
         live.append(row)
         _doc_log(f"[DOC_REF] Candidato vivo ({status}): {row['url']}")
@@ -641,6 +638,21 @@ def _forensic_brief(forensic: dict) -> str:
         f"technical_summary: {forensic.get('technical_summary') or ''}\n"
         f"key_attributes: {attributes}\n"
     )
+
+
+def _unwrap_judge_payload(payload: Any) -> list | None:
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return None
+    for key in _JUDGE_LIST_KEYS:
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value
+    for value in payload.values():
+        if isinstance(value, list):
+            return value
+    return None
 
 
 def _judge_documentary_candidates(
@@ -676,20 +688,25 @@ def _judge_documentary_candidates(
     prompt = (
         "Eres el Juez Documental de Evidencia de un laboratorio forense de antigüedades. "
         "Lee el expediente y el contenido real de cada candidato. "
-        "Devuelve SOLO JSON válido: una lista de objetos, uno por candidato evaluado:\n"
+        "Devuelve DIRECTAMENTE un array JSON `[...]` sin texto adicional, uno por candidato:\n"
         '[{"index":0,"verdict":"OBJECT_PROOF|HALLMARK_PROOF|REJECT",'
         '"reference_type":"official_catalog|museum_archive|pattern_catalog|hallmark_registry",'
         '"evidence_quote":"cita literal breve <=220 chars del contenido/snippet",'
         '"reason":"motivo breve en español"}]\n'
-        "REGLAS:\n"
-        "- REJECT cualquier portada comercial de marca, tienda online de artículos actuales, "
-        "guía genérica introductoria (ej. cómo leer marcas de Limoges sin documentar el "
-        "fabricante/sello concreto), página sin relación específica con el modelo/calibre/"
-        "punzón peritado, o mención vaga de región/estilo.\n"
-        "- OBJECT_PROOF solo si documenta el modelo, referencia, calibre, colección o patrón "
-        "específico de la pieza.\n"
-        "- HALLMARK_PROOF solo si documenta el punzón, sello, marca de fábrica, datación de "
-        "transición o taller específico identificado en la pieza.\n"
+        "CRITERIOS:\n"
+        "- ACEPTA OBJECT_PROOF (reference_type=official_catalog): fichas específicas de producto, "
+        "modelo, serie, colección o historia del diseño en la web oficial del fabricante "
+        "(ej. iittala.com, cartier.com, rolex.com, alessi.com, leica-camera.com) AUNQUE la pieza "
+        "siga en producción y la página muestre precio o botón de compra, siempre que documente "
+        "el modelo/colección concreto del expediente.\n"
+        "- ACEPTA OBJECT_PROOF (museum_archive o pattern_catalog): fichas específicas en museos, "
+        "archivos de diseñadores o catálogos especializados de modelos/referencias.\n"
+        "- ACEPTA HALLMARK_PROOF (hallmark_registry o museum_archive): páginas que documenten el "
+        "punzón, contraste, sello, número de serie, patente o transición histórica de taller "
+        "específica de la pieza.\n"
+        "- REJECT: portadas generales o homepages comerciales sin ficha del modelo, tiendas de "
+        "terceros o revendedores de segunda mano, guías introductorias genéricas que no documenten "
+        "el fabricante/sello concreto, o páginas de otro modelo/serie distinto.\n"
         "- evidence_quote debe ser cita verificable del texto entregado; NUNCA inventada.\n\n"
         f"EXPEDIENTE:\n{_forensic_brief(forensic)}\n"
         + "\n".join(candidate_blocks)
@@ -702,12 +719,16 @@ def _judge_documentary_candidates(
         case_id=case_id,
         user_email=user_email,
     )
-    if not isinstance(payload, list) or not payload:
+    verdicts = _unwrap_judge_payload(payload)
+    if not verdicts:
+        detail = f"{type(payload).__name__}: {str(payload)[:240]!r}"
+        line = f"[DOC_REF] Juez Documental devolvió formato inesperado ({detail})"
+        _doc_log(line)
         traces.append("[DOC_REF] Juez Documental sin veredictos válidos (abstención segura).")
         return [], traces
 
     approved: list[dict] = []
-    for item in payload:
+    for item in verdicts:
         if not isinstance(item, dict):
             continue
         try:
@@ -776,7 +797,6 @@ def _judge_documentary_candidates(
                 continue
             if item["host"] in seen_hosts and not allow_repeat:
                 continue
-            # Prefer one OBJECT_PROOF + one HALLMARK_PROOF when available
             if picked and not allow_repeat:
                 scopes = {row["evidence_scope"] for row in picked}
                 if item["evidence_scope"] in scopes and any(
@@ -820,7 +840,7 @@ def resolve_documentary_references(
     max_refs: int = 2,
     client: Any | None = None,
 ) -> tuple[list[DocumentaryReference], list[str], str]:
-    """Plan dual → embudo disciplinar → lector HTML → juez de evidencia."""
+    """Plan dual → embudo abierto universal → lector HTML → juez de evidencia."""
     forensic = _forensic_dict(forensic_report)
     traces: list[str] = []
 
@@ -874,9 +894,7 @@ def resolve_documentary_references(
 
 
 def _has_current_documentary_pass(dump: dict) -> bool:
-    summary = str(dump.get("documentary_search_summary") or "").strip()
-    if summary:
-        return True
+    """Solo omite re-ejecución si ya hay al menos una prueba verificada por el Juez."""
     existing = dump.get("documentary_references") or []
     if not isinstance(existing, list):
         return False
@@ -896,7 +914,7 @@ def backfill_documentary_references(
     user_email: str | None = None,
     client: Any | None = None,
 ) -> dict | None:
-    """Rellena o re-evalúa referencias v1 legacy; no repite si el buscador v2 ya corrió."""
+    """Re-evalúa si no hay pruebas verificadas (permite reintentar búsqueda negativa)."""
     if isinstance(forensic, ForensicReport):
         dump = forensic.model_dump(mode="json")
     elif isinstance(forensic, dict) and forensic:

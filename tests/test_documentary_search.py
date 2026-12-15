@@ -1,17 +1,23 @@
-"""Tests del buscador documental forense v2 (plan → embudo → lector → juez)."""
+"""Tests del buscador documental forense universal (sin filtros site: por disciplina)."""
 
 from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from agents.documentary_search import (
-    _discipline_domain_filter,
+    _OPEN_EXCLUSIONS,
+    _collect_candidates,
     _fetch_documentary_excerpt,
     _is_blocked_documentary_url,
+    _judge_documentary_candidates,
+    _unwrap_judge_payload,
     backfill_documentary_references,
     resolve_documentary_references,
 )
 from agents.handoff import build_forensic_to_market_handoff
+import agents.documentary_search as documentary_search
 
 
 def _base_forensic(**overrides):
@@ -56,36 +62,68 @@ def test_blocked_marketplaces_auctions_social_and_root_homepages():
     assert _is_blocked_documentary_url(deep) is False
 
 
-def test_discipline_domain_filter_routes_watch_porcelain_jewelry():
-    watch = _discipline_domain_filter(
-        {
-            "taxonomy_key": "relojeria_suiza",
-            "category_name": "Reloj de bolsillo",
-            "technical_summary": "Calibre Lemania",
-        }
-    )
-    assert "site:mikrolisk.de" in watch
-    assert "site:ranfft.de" in watch
+def test_no_hardcoded_discipline_site_filters():
+    assert not hasattr(documentary_search, "_discipline_domain_filter")
+    source = open(documentary_search.__file__, encoding="utf-8").read()
+    assert "site:mikrolisk.de" not in source
+    assert "site:porcelainmarksandmore.com" not in source
+    assert "_discipline_domain_filter" not in source
 
-    porcelain = _discipline_domain_filter(
-        {
-            "taxonomy_key": "porcelana_limoges",
-            "category_name": "Porcelana",
-            "technical_summary": "Limoges faience",
-        }
-    )
-    assert "site:porcelainmarksandmore.com" in porcelain
-    assert "site:infofaience.com" in porcelain
 
-    silver = _discipline_domain_filter(
+def test_collect_candidates_always_runs_open_tracks_despite_lens_urls():
+    lens = [
         {
-            "taxonomy_key": "plateria",
-            "category_name": "Plata inglesa",
-            "technical_summary": "Hallmark silver",
+            "url": f"https://museum.example.org/item/{index}",
+            "title": f"Lens {index}",
+            "snippet": f"snippet {index}",
+            "source": "museum.example.org",
         }
-    )
-    assert "site:925-1000.com" in silver
-    assert "site:silvercollection.it" in silver
+        for index in range(5)
+    ]
+    organic_a = [
+        {
+            "link": "https://www.iittala.com/en/products/ultima-thule-tumbler",
+            "title": "Ultima Thule tumbler",
+            "snippet": "Tapio Wirkkala design",
+        }
+    ]
+    organic_b = [
+        {
+            "link": "https://collections.vam.ac.uk/item/O999/ultima-thule/",
+            "title": "Ultima Thule V&A",
+            "snippet": "Finnish glass archive",
+        }
+    ]
+    calls: list[str] = []
+
+    def _fake_serper(query, **_kwargs):
+        calls.append(query)
+        if "Ultima Thule" in query or "catalogue" in query.casefold() or len(calls) == 1:
+            return organic_a
+        return organic_b
+
+    with patch(
+        "agents.documentary_search._serper_documentary_search",
+        side_effect=_fake_serper,
+    ):
+        rows, traces, serper_calls = _collect_candidates(
+            {"taxonomy_key": "vidrio_nordico", "category_name": "Vidrio"},
+            lens_visual_matches=lens,
+            object_query='Iittala "Ultima Thule" catalogue',
+            hallmark_query='"Tapio Wirkkala" Iittala glass archive',
+            case_id="EXP-CH-987C",
+            user_email=None,
+        )
+    assert serper_calls == 2
+    assert len(calls) == 2
+    assert all(_OPEN_EXCLUSIONS in query for query in calls)
+    assert all("site:mikrolisk.de" not in query for query in calls)
+    assert any("Pista A:" in line for line in traces)
+    assert any("Pista B:" in line for line in traces)
+    origins = {row["origin"] for row in rows}
+    assert "serper_doc" in origins
+    lens_count = sum(1 for row in rows if row["origin"] == "lens")
+    assert lens_count <= 2
 
 
 def test_fetch_documentary_excerpt_strips_chrome_and_returns_text():
@@ -127,6 +165,77 @@ def test_fetch_documentary_excerpt_strips_chrome_and_returns_text():
     assert "Buy now" not in excerpt
 
 
+def test_fetch_timeout_returns_blocked_snippet_only():
+    with patch(
+        "agents.documentary_search.requests.get",
+        side_effect=requests.exceptions.Timeout(),
+    ):
+        status, excerpt = _fetch_documentary_excerpt(
+            "https://www.iittala.com/en/products/ultima-thule-tumbler"
+        )
+    assert status == "blocked_snippet_only"
+    assert excerpt == ""
+
+
+def test_unwrap_judge_payload_accepts_list_and_wrapping_dict():
+    direct = [{"index": 0, "verdict": "REJECT"}]
+    assert _unwrap_judge_payload(direct) is direct
+    wrapped = {"verdicts": [{"index": 0, "verdict": "OBJECT_PROOF"}]}
+    assert _unwrap_judge_payload(wrapped) == wrapped["verdicts"]
+    nested = {"meta": 1, "results": [{"index": 1, "verdict": "HALLMARK_PROOF"}]}
+    assert _unwrap_judge_payload(nested) == nested["results"]
+
+
+def test_judge_accepts_wrapping_dict_verdicts():
+    forensic = _base_forensic()
+    candidates = [
+        {
+            "url": "https://www.iittala.com/en/products/ultima-thule-tumbler",
+            "title": "Ultima Thule",
+            "snippet": "Tapio Wirkkala",
+            "source_name": "iittala.com",
+            "origin": "serper_doc",
+            "level": 1,
+            "host": "iittala.com",
+            "key": "https://iittala.com/en/products/ultima-thule-tumbler",
+            "fetch_status": "ok",
+            "excerpt": "Ultima Thule tumbler designed by Tapio Wirkkala for Iittala.",
+        }
+    ]
+    with (
+        patch(
+            "agents.documentary_search._gemini_json",
+            return_value={
+                "verdicts": [
+                    {
+                        "index": 0,
+                        "verdict": "OBJECT_PROOF",
+                        "reference_type": "official_catalog",
+                        "evidence_quote": "Ultima Thule tumbler designed by Tapio Wirkkala for Iittala.",
+                        "reason": "Ficha oficial del modelo",
+                    }
+                ]
+            },
+        ),
+        patch(
+            "agents.documentary_search._resolve_client",
+            return_value=MagicMock(),
+        ),
+    ):
+        refs, traces = _judge_documentary_candidates(
+            forensic,
+            candidates,
+            client=MagicMock(),
+            case_id="EXP",
+            user_email=None,
+            max_refs=2,
+        )
+    assert len(refs) == 1
+    assert refs[0].verified_by_judge is True
+    assert refs[0].evidence_scope == "object_proof"
+    assert any("OBJECT_PROOF" in line for line in traces)
+
+
 def test_resolve_rejects_when_judge_returns_reject():
     forensic = _base_forensic()
     live = [
@@ -136,7 +245,7 @@ def test_resolve_rejects_when_judge_returns_reject():
             "snippet": "Buy dinnerware",
             "source_name": "raynaud.fr",
             "origin": "serper_doc",
-            "level": 2,
+            "level": 1,
             "host": "raynaud.fr",
             "key": "https://raynaud.fr/collections/current",
             "fetch_status": "ok",
@@ -155,7 +264,7 @@ def test_resolve_rejects_when_judge_returns_reject():
     with (
         patch(
             "agents.documentary_search._collect_candidates",
-            return_value=(live, ["[DOC_REF] Nivel 1"], 1),
+            return_value=(live, ["[DOC_REF] Pista A:"], 1),
         ),
         patch(
             "agents.documentary_search._enrich_with_excerpts",
@@ -226,7 +335,7 @@ def test_resolve_approves_hallmark_and_object_proof_with_quote():
     with (
         patch(
             "agents.documentary_search._collect_candidates",
-            return_value=(live, [], 1),
+            return_value=(live, [], 2),
         ),
         patch(
             "agents.documentary_search._enrich_with_excerpts",
@@ -260,7 +369,7 @@ def test_resolve_negative_search_when_all_rejected():
             "snippet": "Generic guide",
             "source_name": "example.com",
             "origin": "serper_doc",
-            "level": 2,
+            "level": 1,
             "host": "example.com",
             "key": "https://example.com/guide/how-to-read-limoges-marks",
             "fetch_status": "ok",
@@ -270,7 +379,7 @@ def test_resolve_negative_search_when_all_rejected():
     with (
         patch(
             "agents.documentary_search._collect_candidates",
-            return_value=(live, ["[DOC_REF] Nivel 2"], 2),
+            return_value=(live, ["[DOC_REF] Pista A:"], 2),
         ),
         patch(
             "agents.documentary_search._enrich_with_excerpts",
@@ -299,22 +408,12 @@ def test_resolve_negative_search_when_all_rejected():
     assert "2 consulta" in summary or "2 consulta(s)" in summary
 
 
-def test_backfill_replaces_legacy_and_skips_verified_pass():
-    legacy = _base_forensic(
-        documentary_references=[
-            {
-                "url": "https://www.raynaud.fr/",
-                "title": "Raynaud home",
-                "source_name": "raynaud.fr",
-                "reference_type": "official_catalog",
-                "origin": "serper_doc",
-                "verification_note": "legacy v1",
-                "verified_by_judge": False,
-                "evidence_scope": "unverified_legacy",
-                "evidence_quote": "",
-            }
-        ],
-        documentary_search_summary="",
+def test_backfill_retries_negative_summary_and_skips_verified():
+    negative = _base_forensic(
+        documentary_references=[],
+        documentary_search_summary=(
+            "Búsqueda documental negativa: 1 consulta(s) Serper y 0 página(s) auditada(s)."
+        ),
     )
     approved = [
         type(
@@ -322,14 +421,14 @@ def test_backfill_replaces_legacy_and_skips_verified_pass():
             (),
             {
                 "model_dump": lambda self, mode="json": {
-                    "url": "https://www.porcelainmarksandmore.com/related/france/limoges-01.php",
-                    "title": "Limoges marks",
-                    "source_name": "porcelainmarksandmore.com",
-                    "reference_type": "hallmark_registry",
+                    "url": "https://www.iittala.com/en/products/ultima-thule-tumbler",
+                    "title": "Ultima Thule",
+                    "source_name": "iittala.com",
+                    "reference_type": "official_catalog",
                     "origin": "serper_doc",
                     "verification_note": "ok",
-                    "evidence_quote": "Tressemanes & Vogt / Raynaud after 1919",
-                    "evidence_scope": "hallmark_proof",
+                    "evidence_quote": "Ultima Thule tumbler by Tapio Wirkkala",
+                    "evidence_scope": "object_proof",
                     "verified_by_judge": True,
                 }
             },
@@ -337,9 +436,9 @@ def test_backfill_replaces_legacy_and_skips_verified_pass():
     ]
     with patch(
         "agents.documentary_search.resolve_documentary_references",
-        return_value=(approved, ["[DOC_REF] HALLMARK_PROOF"], "Búsqueda documental positiva."),
+        return_value=(approved, ["[DOC_REF] OBJECT_PROOF"], "Búsqueda documental positiva."),
     ) as mocked:
-        updated = backfill_documentary_references(legacy)
+        updated = backfill_documentary_references(negative)
     assert mocked.called
     assert updated is not None
     assert updated["documentary_search_summary"] == "Búsqueda documental positiva."
@@ -348,11 +447,11 @@ def test_backfill_replaces_legacy_and_skips_verified_pass():
     already = _base_forensic(
         documentary_references=[
             {
-                "url": "https://www.porcelainmarksandmore.com/related/france/limoges-01.php",
-                "title": "Limoges marks",
+                "url": "https://www.iittala.com/en/products/ultima-thule-tumbler",
+                "title": "Ultima Thule",
                 "verified_by_judge": True,
                 "evidence_quote": "quote",
-                "evidence_scope": "hallmark_proof",
+                "evidence_scope": "object_proof",
             }
         ],
         documentary_search_summary="ya auditado",
