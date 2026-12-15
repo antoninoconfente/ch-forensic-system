@@ -496,6 +496,7 @@ class ObjetoSingular(BaseModel):
 
 _DOC_REFERENCE_TYPES = {"official_catalog", "museum_archive", "pattern_catalog", "hallmark_registry"}
 _DOC_REFERENCE_ORIGINS = {"lens", "serper_doc"}
+_DOC_EVIDENCE_SCOPES = {"object_proof", "hallmark_proof", "unverified_legacy"}
 
 
 class DocumentaryReference(BaseModel):
@@ -511,8 +512,16 @@ class DocumentaryReference(BaseModel):
     )
     origin: Literal["lens", "serper_doc"] = Field(default="lens")
     verification_note: str = Field(default="")
+    evidence_quote: str = Field(
+        default="",
+        description="Cita literal breve extraída del contenido real de la página que acredita el objeto o el punzón.",
+    )
+    evidence_scope: Literal["object_proof", "hallmark_proof", "unverified_legacy"] = Field(
+        default="unverified_legacy"
+    )
+    verified_by_judge: bool = Field(default=False)
 
-    @field_validator("url", "title", "source_name", "verification_note", mode="before")
+    @field_validator("url", "title", "source_name", "verification_note", "evidence_quote", mode="before")
     @classmethod
     def strip_documentary_text(cls, value: object) -> str:
         return str(value or "").strip()
@@ -598,6 +607,21 @@ class ForensicReport(BaseModel):
         description="Historial de preguntas ya respondidas.",
     )
     documentary_references: list[DocumentaryReference] = Field(default_factory=list)
+    documentary_queries: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Hasta 2 consultas documentales quirúrgicas en el idioma técnico de la manufactura "
+            "(sin palabras de precio): Pista A para modelo/catálogo/museo y Pista B para "
+            "punzón/sello/transición histórica."
+        ),
+    )
+    documentary_search_summary: str = Field(
+        default="",
+        description=(
+            "Constancia pericial del resultado documental "
+            "(o de búsqueda negativa en cadena de custodia)."
+        ),
+    )
 
     @field_validator("documentary_references", mode="before")
     @classmethod
@@ -621,12 +645,40 @@ class ForensicReport(BaseModel):
             row["title"] = str(row.get("title") or "").strip()
             row["source_name"] = str(row.get("source_name") or "").strip()
             row["verification_note"] = str(row.get("verification_note") or "").strip()
+            row["evidence_quote"] = str(row.get("evidence_quote") or "").strip()
             if row.get("reference_type") not in _DOC_REFERENCE_TYPES:
                 row["reference_type"] = "official_catalog"
             if row.get("origin") not in _DOC_REFERENCE_ORIGINS:
                 row["origin"] = "lens"
+            if row.get("evidence_scope") not in _DOC_EVIDENCE_SCOPES:
+                row["evidence_scope"] = "unverified_legacy"
+            row["verified_by_judge"] = bool(row.get("verified_by_judge"))
             kept.append(row)
         return kept
+
+    @field_validator("documentary_queries", mode="before")
+    @classmethod
+    def coerce_documentary_queries(cls, value: object) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            return []
+        kept: list[str] = []
+        for item in value:
+            text = str(item or "").strip()
+            if not text or text in kept:
+                continue
+            kept.append(text)
+            if len(kept) >= 3:
+                break
+        return kept
+
+    @field_validator("documentary_search_summary", mode="before")
+    @classmethod
+    def coerce_documentary_search_summary(cls, value: object) -> str:
+        return str(value or "").strip()
 
     @computed_field  # type: ignore[prop-decorator]
     @property

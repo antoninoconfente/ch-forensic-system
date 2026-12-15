@@ -1671,9 +1671,19 @@ class ExpertCouncilOrchestrator:
         web_context = "—"
         successful_queries: list[str] = []
 
+        from agents.documentary_search import backfill_documentary_references
+
+        updated_forensic_dump = backfill_documentary_references(
+            parsed_forensic if parsed_forensic is not None else forensic_raw,
+            lens_visual_matches=list(metadata.get("lens_visual_matches") or []),
+            case_id=case_id,
+            user_email=pipeline_user_email,
+        )
+        forensic_for_market = updated_forensic_dump or parsed_forensic or forensic_raw
+
         try:
             market_handoff = build_forensic_to_market_handoff(
-                parsed_forensic or forensic_raw,
+                forensic_for_market,
                 expert_entries=expert_entries,
             )
             market_model = self.market_agent.analyze(
@@ -1723,14 +1733,6 @@ class ExpertCouncilOrchestrator:
             updated_dictamen = renumber_markdown_headers(updated_dictamen)
 
         stored = dict(metadata)
-        from agents.documentary_search import backfill_documentary_references
-
-        updated_forensic_dump = backfill_documentary_references(
-            parsed_forensic if parsed_forensic is not None else forensic_raw,
-            lens_visual_matches=list(metadata.get("lens_visual_matches") or []),
-            case_id=case_id,
-            user_email=pipeline_user_email,
-        )
         if updated_forensic_dump:
             stored["forensic_report"] = updated_forensic_dump
         if market_report is not None:

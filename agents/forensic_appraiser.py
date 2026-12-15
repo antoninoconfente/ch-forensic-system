@@ -208,18 +208,23 @@ class UniversalForensicAgent:
             _forensic_log(f"[FORENSE B] Peritaje listo ({time.perf_counter() - t0:.1f}s)")
             if report is not None:
                 try:
-                    refs, doc_lines = resolve_documentary_references(
+                    refs, doc_lines, search_summary = resolve_documentary_references(
                         report,
                         lens_visual_matches=lens_visual_matches,
                         case_id=case_id,
                         user_email=resolved_email,
+                        client=self.client,
                     )
                     trail = list(report.global_audit_trail or [])
                     for line in doc_lines:
                         if line not in trail:
                             trail.append(line)
                     report = report.model_copy(
-                        update={"documentary_references": refs, "global_audit_trail": trail}
+                        update={
+                            "documentary_references": refs,
+                            "documentary_search_summary": search_summary,
+                            "global_audit_trail": trail,
+                        }
                     )
                 except Exception as exc:
                     _forensic_log(f"[FORENSE] Referencias documentales omitidas: {exc}")
@@ -518,6 +523,9 @@ class UniversalForensicAgent:
             "Usa anomalies_detected y new_protocol_insights solo para hallazgos técnicos; "
             "las peticiones al perito van SOLO en expert_requests (ExpertRequest), cada una con direct_question. "
             "El impacto económico y de confianza solo en global_audit_trail.\n\n"
+            "documentary_queries: rellena 1–2 consultas documentales quirúrgicas en el idioma técnico "
+            "de la manufactura (sin palabras de precio ni subasta). Pista A = modelo/catálogo/museo; "
+            "Pista B = punzón/sello/historia de taller. Array vacío solo si no hay identidad documental útil.\n\n"
             f"{STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE}"
         )
         prompt = (

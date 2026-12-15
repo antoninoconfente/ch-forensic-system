@@ -275,20 +275,42 @@ def _render_forensic_block(forensic_report: dict) -> None:
         "pattern_catalog": "CATÁLOGO DE PATRÓN",
         "hallmark_registry": "REGISTRO DE MARCA / PUNZÓN",
     }
+    _SCOPE_LABELS = {
+        "object_proof": "PRUEBA DE OBJETO / CATÁLOGO",
+        "hallmark_proof": "PRUEBA DE PUNZÓN / MARCA",
+    }
     doc_refs = [
         ref
         for ref in (forensic_report.get("documentary_references") or [])
         if isinstance(ref, dict) and _text(ref.get("url"))
     ]
-    if doc_refs:
+    search_summary = _text(forensic_report.get("documentary_search_summary"))
+    if doc_refs or search_summary:
         _heading("Referencias documentales y catálogo")
+        if not doc_refs and search_summary:
+            with ui.column().classes("w-full gap-1 px-4 py-3").style(
+                "border:1px solid rgba(20,20,19,0.12);background:#F8F6F2"
+            ):
+                ui.html(
+                    "<span class='micro-coord block'>"
+                    "CADENA DE CUSTODIA DOCUMENTAL · BÚSQUEDA NEGATIVA"
+                    "</span>"
+                )
+                ui.html(
+                    f"<p class='m-0 text-sm text-[#625E57] leading-relaxed'>"
+                    f"{html.escape(search_summary)}</p>"
+                )
         for ref in doc_refs:
             url = _safe_http_url(_text(ref.get("url")))
             if not url:
                 continue
-            label = _DOC_LABELS.get(_text(ref.get("reference_type")), "CATÁLOGO OFICIAL")
+            scope = _text(ref.get("evidence_scope"))
+            label = _SCOPE_LABELS.get(scope) or _DOC_LABELS.get(
+                _text(ref.get("reference_type")), "CATÁLOGO OFICIAL"
+            )
             source_name = _text(ref.get("source_name"))
             title = _text(ref.get("title")) or source_name or "Referencia documental"
+            quote = _text(ref.get("evidence_quote"))
             note = _text(ref.get("verification_note"))
             with ui.column().classes("w-full gap-1 px-4 py-3").style(
                 "border:1px solid rgba(20,20,19,0.15);background:#F8F6F2"
@@ -303,7 +325,13 @@ def _render_forensic_block(forensic_report: dict) -> None:
                     "<div class='editorial-serif text-base text-[#141413] leading-snug'>"
                     f"{html.escape(title)}</div>"
                 )
-                if note:
+                if quote:
+                    ui.html(
+                        "<blockquote class='m-0 border-l-2 border-[#141413]/30 pl-3 "
+                        "italic text-sm text-[#3F3C37] leading-relaxed'>"
+                        f"{html.escape(quote)}</blockquote>"
+                    )
+                if note and note.casefold() != quote.casefold():
                     ui.html(
                         f"<p class='m-0 text-sm text-[#625E57] leading-relaxed'>{html.escape(note)}</p>"
                     )

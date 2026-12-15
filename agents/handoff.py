@@ -227,6 +227,30 @@ def build_forensic_to_market_handoff(
     if peso == "":
         peso = None
 
+    documentary_references: list[dict] = []
+    for item in data.get("documentary_references") or []:
+        if hasattr(item, "model_dump"):
+            row = item.model_dump()
+        elif isinstance(item, dict):
+            row = item
+        else:
+            continue
+        if not bool(row.get("verified_by_judge")):
+            continue
+        url = _clean_text(row.get("url"))
+        if not url:
+            continue
+        documentary_references.append(
+            {
+                "evidence_scope": _clean_text(row.get("evidence_scope")) or "unverified_legacy",
+                "reference_type": _clean_text(row.get("reference_type")) or "official_catalog",
+                "source_name": _clean_text(row.get("source_name")),
+                "title": _clean_text(row.get("title")),
+                "evidence_quote": _clean_text(row.get("evidence_quote")),
+                "url": url,
+            }
+        )
+
     return {
         "suggested_title": _clean_text(data.get("suggested_title")),
         "taxonomy_key": _clean_text(data.get("taxonomy_key")),
@@ -246,4 +270,5 @@ def build_forensic_to_market_handoff(
         "has_factory_serial": domain["has_factory_serial"],
         "serial_decoding": domain["serial_decoding"],
         "resolved_expert_facts": facts,
+        "documentary_references": documentary_references,
     }
