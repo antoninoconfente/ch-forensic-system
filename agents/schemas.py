@@ -494,6 +494,37 @@ class ObjetoSingular(BaseModel):
     campos_estructurales_sugeridos: list[str] = Field(default_factory=list)
 
 
+_DOC_REFERENCE_TYPES = {"official_catalog", "museum_archive", "pattern_catalog", "hallmark_registry"}
+_DOC_REFERENCE_ORIGINS = {"lens", "serper_doc"}
+
+
+class DocumentaryReference(BaseModel):
+    """Fuente documental verificada: catálogo, museo o registro de punzones."""
+
+    model_config = LLM_RESPONSE_CONFIG
+
+    url: str = Field(..., min_length=8)
+    title: str = Field(default="")
+    source_name: str = Field(default="")
+    reference_type: Literal["official_catalog", "museum_archive", "pattern_catalog", "hallmark_registry"] = Field(
+        default="official_catalog"
+    )
+    origin: Literal["lens", "serper_doc"] = Field(default="lens")
+    verification_note: str = Field(default="")
+
+    @field_validator("url", "title", "source_name", "verification_note", mode="before")
+    @classmethod
+    def strip_documentary_text(cls, value: object) -> str:
+        return str(value or "").strip()
+
+    @field_validator("url")
+    @classmethod
+    def require_http_url(cls, value: str) -> str:
+        if not value.startswith(("http://", "https://")):
+            raise ValueError("La URL documental debe usar http:// o https://")
+        return value
+
+
 class ForensicReport(BaseModel):
     model_config = LLM_RESPONSE_CONFIG
 
@@ -566,6 +597,36 @@ class ForensicReport(BaseModel):
         default_factory=list,
         description="Historial de preguntas ya respondidas.",
     )
+    documentary_references: list[DocumentaryReference] = Field(default_factory=list)
+
+    @field_validator("documentary_references", mode="before")
+    @classmethod
+    def coerce_documentary_references(cls, value: object) -> list:
+        if value is None or not isinstance(value, list):
+            return []
+        kept: list = []
+        for item in value:
+            if len(kept) >= 2:
+                break
+            if isinstance(item, DocumentaryReference):
+                kept.append(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if len(url) < 8 or not url.startswith(("http://", "https://")):
+                continue
+            row = dict(item)
+            row["url"] = url
+            row["title"] = str(row.get("title") or "").strip()
+            row["source_name"] = str(row.get("source_name") or "").strip()
+            row["verification_note"] = str(row.get("verification_note") or "").strip()
+            if row.get("reference_type") not in _DOC_REFERENCE_TYPES:
+                row["reference_type"] = "official_catalog"
+            if row.get("origin") not in _DOC_REFERENCE_ORIGINS:
+                row["origin"] = "lens"
+            kept.append(row)
+        return kept
 
     @computed_field  # type: ignore[prop-decorator]
     @property

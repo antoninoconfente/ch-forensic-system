@@ -1291,6 +1291,7 @@ class ExpertCouncilOrchestrator:
                 case_id=case_id,
                 expert_resolution_directive=expert_directive,
                 user_email=pipeline_user_email,
+                lens_visual_matches=list(prior_extras.get("lens_visual_matches") or []),
             )
         except Exception as exc:
             _record_ai_failure(ai_connection_errors, "Agente forense", exc)
@@ -1722,6 +1723,16 @@ class ExpertCouncilOrchestrator:
             updated_dictamen = renumber_markdown_headers(updated_dictamen)
 
         stored = dict(metadata)
+        from agents.documentary_search import backfill_documentary_references
+
+        updated_forensic_dump = backfill_documentary_references(
+            parsed_forensic if parsed_forensic is not None else forensic_raw,
+            lens_visual_matches=list(metadata.get("lens_visual_matches") or []),
+            case_id=case_id,
+            user_email=pipeline_user_email,
+        )
+        if updated_forensic_dump:
+            stored["forensic_report"] = updated_forensic_dump
         if market_report is not None:
             stored["market_valuation_report"] = market_report.model_dump()
             stored.setdefault("market_valuation", stored["market_valuation_report"])
@@ -1773,6 +1784,11 @@ class ExpertCouncilOrchestrator:
         return {
             "dictamen_text": refreshed_dictamen,
             "market_valuation_report": stored.get("market_valuation_report"),
+            **(
+                {"forensic_report": stored.get("forensic_report")}
+                if stored.get("forensic_report")
+                else {}
+            ),
             **_rfi_contract(
                 workflow_state=str(stored.get("workflow_state") or WORKFLOW_EN_EVALUACION),
                 status=str(stored.get("status") or "draft"),

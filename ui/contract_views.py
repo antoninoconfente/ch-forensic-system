@@ -269,6 +269,47 @@ def _render_forensic_block(forensic_report: dict) -> None:
             ["Identificación", identification],
         ],
     )
+    _DOC_LABELS = {
+        "official_catalog": "CATÁLOGO OFICIAL",
+        "museum_archive": "MUSEO / ARCHIVO",
+        "pattern_catalog": "CATÁLOGO DE PATRÓN",
+        "hallmark_registry": "REGISTRO DE MARCA / PUNZÓN",
+    }
+    doc_refs = [
+        ref
+        for ref in (forensic_report.get("documentary_references") or [])
+        if isinstance(ref, dict) and _text(ref.get("url"))
+    ]
+    if doc_refs:
+        _heading("Referencias documentales y catálogo")
+        for ref in doc_refs:
+            url = _safe_http_url(_text(ref.get("url")))
+            if not url:
+                continue
+            label = _DOC_LABELS.get(_text(ref.get("reference_type")), "CATÁLOGO OFICIAL")
+            source_name = _text(ref.get("source_name"))
+            title = _text(ref.get("title")) or source_name or "Referencia documental"
+            note = _text(ref.get("verification_note"))
+            with ui.column().classes("w-full gap-1 px-4 py-3").style(
+                "border:1px solid rgba(20,20,19,0.15);background:#F8F6F2"
+            ):
+                ui.html(
+                    "<span class='micro-coord block'>"
+                    f"{html.escape(label)}"
+                    f"{(' · ' + html.escape(source_name)) if source_name else ''}"
+                    "</span>"
+                )
+                ui.html(
+                    "<div class='editorial-serif text-base text-[#141413] leading-snug'>"
+                    f"{html.escape(title)}</div>"
+                )
+                if note:
+                    ui.html(
+                        f"<p class='m-0 text-sm text-[#625E57] leading-relaxed'>{html.escape(note)}</p>"
+                    )
+                ui.link("Ver referencia ↗", url, new_tab=True).classes(
+                    "text-sm text-[#141413] underline decoration-[#141413]/40"
+                )
     if serial:
         _heading("Decodificación de serie")
         _editorial_table(

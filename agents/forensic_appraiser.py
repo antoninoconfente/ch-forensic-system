@@ -15,6 +15,7 @@ from google.genai import types
 from pydantic import ValidationError
 
 from agents.council_prompts import STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE
+from agents.documentary_search import resolve_documentary_references
 from agents.forensic_epistemology import (
     FORENSIC_CATALOG_INFERENCE_DIRECTIVE,
     FORENSIC_EXPERT_REQUESTS_DYNAMIC_COUNT_DIRECTIVE,
@@ -162,6 +163,7 @@ class UniversalForensicAgent:
         case_id: str = "DEFAULT",
         expert_resolution_directive: str = "",
         user_email: str | None = None,
+        lens_visual_matches: list[dict] | None = None,
     ) -> ForensicReport | None:
         if not self.client:
             _forensic_log("[FORENSE] Sin cliente Gemini; se omite peritaje estructurado.")
@@ -204,6 +206,23 @@ class UniversalForensicAgent:
                 expert_resolution_directive=expert_resolution_directive,
             )
             _forensic_log(f"[FORENSE B] Peritaje listo ({time.perf_counter() - t0:.1f}s)")
+            if report is not None:
+                try:
+                    refs, doc_lines = resolve_documentary_references(
+                        report,
+                        lens_visual_matches=lens_visual_matches,
+                        case_id=case_id,
+                        user_email=resolved_email,
+                    )
+                    trail = list(report.global_audit_trail or [])
+                    for line in doc_lines:
+                        if line not in trail:
+                            trail.append(line)
+                    report = report.model_copy(
+                        update={"documentary_references": refs, "global_audit_trail": trail}
+                    )
+                except Exception as exc:
+                    _forensic_log(f"[FORENSE] Referencias documentales omitidas: {exc}")
 
             if report and report.new_protocol_insights:
                 _forensic_log(

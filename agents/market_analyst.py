@@ -710,7 +710,8 @@ class MarketIntelligenceAgent:
             prior = prior_by_key.get(key) if key else None
             if prior is None and title_key:
                 prior = prior_by_title.get(title_key)
-            if prior is None or not (prior.visual_verdict or prior.thumbnail_url):
+            dead_link = "enlace original inaccesible o expirado" in (prior.what_differs or "").casefold() if prior else False
+            if prior is None or (not dead_link and not (prior.visual_verdict or prior.thumbnail_url)):
                 restored.append(comp)
                 continue
             update = {

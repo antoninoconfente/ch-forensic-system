@@ -2551,6 +2551,8 @@ def index_page():
                             if updated and not str(updated).startswith("[ERR") and not str(updated).startswith("Error"):
                                 stored = dict(get_case_view_model(case_id) or payload)
                                 stored["dictamen_text"] = updated
+                                if result.get("forensic_report"):
+                                    stored["forensic_report"] = result["forensic_report"]
                                 if result.get("market_valuation_report"):
                                     stored["market_valuation_report"] = result["market_valuation_report"]
                                 if result.get("master_global_audit_trail"):
