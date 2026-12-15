@@ -18,13 +18,21 @@ from google.genai import types
 from agents.schemas import DocumentaryReference, ForensicReport
 from database.client import log_finops_metric
 
-_JUDGE_MODEL = "gemini-2.5-flash"
+DEFAULT_DOCUMENTARY_MODEL = "gemini-3.8-flash"
 _MAX_CANDIDATES = 8
 _MAX_HTML_BYTES = 180_000
 _EXCERPT_CHARS = 2400
 _QUOTE_MAX = 220
 _MAX_LENS_CANDIDATES = 2
 _MAX_SERPER_TRACKS = 6
+
+
+def _resolve_model_name(model_name: str | None) -> str:
+    return (
+        (model_name or "").strip()
+        or (os.getenv("GEMINI_MODEL") or "").strip()
+        or DEFAULT_DOCUMENTARY_MODEL
+    )
 
 _BROWSER_HEADERS = {
     "User-Agent": (
@@ -243,11 +251,13 @@ def _gemini_json(
     operation_type: str,
     case_id: str | None,
     user_email: str | None,
+    model_name: str | None = None,
 ) -> Any | None:
+    resolved_model = _resolve_model_name(model_name)
     started = time.perf_counter()
     try:
         response = client.models.generate_content(
-            model=_JUDGE_MODEL,
+            model=resolved_model,
             contents=prompt,
             config=types.GenerateContentConfig(
                 temperature=temperature,
@@ -268,7 +278,7 @@ def _gemini_json(
                 execution_time_ms=elapsed,
                 case_id=case_id,
                 user_email=user_email,
-                model_name=_JUDGE_MODEL,
+                model_name=resolved_model,
             )
         except Exception:
             pass
@@ -278,7 +288,7 @@ def _gemini_json(
             _doc_log(f"[DOC_REF] JSON inválido en {operation_type}: {raw_text[:280]!r}")
         return parsed
     except Exception as exc:
-        _doc_log(f"[DOC_REF] Gemini ({operation_type}) falló: {exc}")
+        _doc_log(f"[DOC_REF] Gemini ({operation_type}, {resolved_model}) falló: {exc}")
         return None
 
 
@@ -304,6 +314,7 @@ def _plan_documentary_queries(
     client: Any | None,
     case_id: str | None,
     user_email: str | None,
+    model_name: str | None = None,
 ) -> tuple[str, str, list[str]]:
     traces: list[str] = []
     existing = [
@@ -350,6 +361,7 @@ def _plan_documentary_queries(
             operation_type="documentary_query_plan",
             case_id=case_id,
             user_email=user_email,
+            model_name=model_name,
         )
         if isinstance(payload, dict):
             object_query = _clean_query_text(str(payload.get("object_query") or ""))
@@ -663,6 +675,7 @@ def _judge_documentary_candidates(
     case_id: str | None,
     user_email: str | None,
     max_refs: int,
+    model_name: str | None = None,
 ) -> tuple[list[DocumentaryReference], list[str]]:
     traces: list[str] = []
     if not candidates:
@@ -718,6 +731,7 @@ def _judge_documentary_candidates(
         operation_type="documentary_judge",
         case_id=case_id,
         user_email=user_email,
+        model_name=model_name,
     )
     verdicts = _unwrap_judge_payload(payload)
     if not verdicts:
@@ -839,6 +853,7 @@ def resolve_documentary_references(
     user_email: str | None = None,
     max_refs: int = 2,
     client: Any | None = None,
+    model_name: str | None = None,
 ) -> tuple[list[DocumentaryReference], list[str], str]:
     """Plan dual → embudo abierto universal → lector HTML → juez de evidencia."""
     forensic = _forensic_dict(forensic_report)
@@ -849,6 +864,7 @@ def resolve_documentary_references(
         client=client,
         case_id=case_id,
         user_email=user_email,
+        model_name=model_name,
     )
     traces.extend(plan_traces)
 
@@ -871,6 +887,7 @@ def resolve_documentary_references(
         case_id=case_id,
         user_email=user_email,
         max_refs=max_refs,
+        model_name=model_name,
     )
     traces.extend(judge_traces)
 
@@ -913,6 +930,7 @@ def backfill_documentary_references(
     case_id: str | None = None,
     user_email: str | None = None,
     client: Any | None = None,
+    model_name: str | None = None,
 ) -> dict | None:
     """Re-evalúa si no hay pruebas verificadas (permite reintentar búsqueda negativa)."""
     if isinstance(forensic, ForensicReport):
@@ -929,6 +947,7 @@ def backfill_documentary_references(
         case_id=case_id,
         user_email=user_email,
         client=client,
+        model_name=model_name,
     )
     dump["documentary_references"] = [ref.model_dump(mode="json") for ref in refs]
     dump["documentary_search_summary"] = search_summary

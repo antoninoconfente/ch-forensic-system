@@ -1678,6 +1678,8 @@ class ExpertCouncilOrchestrator:
             lens_visual_matches=list(metadata.get("lens_visual_matches") or []),
             case_id=case_id,
             user_email=pipeline_user_email,
+            client=getattr(self.forensic_agent, "client", None),
+            model_name=getattr(self.forensic_agent, "model_name", None),
         )
         forensic_for_market = updated_forensic_dump or parsed_forensic or forensic_raw
 

@@ -214,6 +214,7 @@ class UniversalForensicAgent:
                         case_id=case_id,
                         user_email=resolved_email,
                         client=self.client,
+                        model_name=self.model_name,
                     )
                     trail = list(report.global_audit_trail or [])
                     for line in doc_lines:

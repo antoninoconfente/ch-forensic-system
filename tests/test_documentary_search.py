@@ -7,11 +7,13 @@ from unittest.mock import MagicMock, patch
 import requests
 
 from agents.documentary_search import (
+    DEFAULT_DOCUMENTARY_MODEL,
     _OPEN_EXCLUSIONS,
     _collect_candidates,
     _fetch_documentary_excerpt,
     _is_blocked_documentary_url,
     _judge_documentary_candidates,
+    _resolve_model_name,
     _unwrap_judge_payload,
     backfill_documentary_references,
     resolve_documentary_references,
@@ -68,6 +70,73 @@ def test_no_hardcoded_discipline_site_filters():
     assert "site:mikrolisk.de" not in source
     assert "site:porcelainmarksandmore.com" not in source
     assert "_discipline_domain_filter" not in source
+
+
+def test_default_documentary_model_is_gemini_3_8_flash():
+    assert DEFAULT_DOCUMENTARY_MODEL == "gemini-3.8-flash"
+    source = open(documentary_search.__file__, encoding="utf-8").read()
+    assert "gemini-2.5-flash" not in source
+    assert '_JUDGE_MODEL' not in source
+    with patch("agents.documentary_search.os.getenv", return_value=""):
+        assert _resolve_model_name(None) == "gemini-3.8-flash"
+        assert _resolve_model_name("") == "gemini-3.8-flash"
+    assert _resolve_model_name("gemini-custom-test") == "gemini-custom-test"
+
+
+def test_resolve_passes_explicit_model_name_to_generate_content():
+    forensic = _base_forensic(documentary_queries=[])
+    live = [
+        {
+            "url": "https://www.iittala.com/en/products/ultima-thule-tumbler",
+            "title": "Ultima Thule",
+            "snippet": "Tapio Wirkkala",
+            "source_name": "iittala.com",
+            "origin": "serper_doc",
+            "level": 1,
+            "host": "iittala.com",
+            "key": "https://iittala.com/en/products/ultima-thule-tumbler",
+            "fetch_status": "ok",
+            "excerpt": "Ultima Thule tumbler designed by Tapio Wirkkala for Iittala.",
+        }
+    ]
+    fake_client = MagicMock()
+    fake_response = MagicMock()
+    fake_response.text = (
+        '[{"index":0,"verdict":"OBJECT_PROOF","reference_type":"official_catalog",'
+        '"evidence_quote":"Ultima Thule tumbler designed by Tapio Wirkkala for Iittala.",'
+        '"reason":"Ficha oficial"}]'
+    )
+    fake_response.usage_metadata = MagicMock(prompt_token_count=10, candidates_token_count=5)
+    fake_client.models.generate_content.return_value = fake_response
+
+    with (
+        patch(
+            "agents.documentary_search._plan_documentary_queries",
+            return_value=("Iittala Ultima Thule", "Tapio Wirkkala archive", []),
+        ),
+        patch(
+            "agents.documentary_search._collect_candidates",
+            return_value=(live, [], 1),
+        ),
+        patch(
+            "agents.documentary_search._enrich_with_excerpts",
+            return_value=live,
+        ),
+        patch(
+            "agents.documentary_search._resolve_client",
+            return_value=fake_client,
+        ),
+        patch("agents.documentary_search.log_finops_metric"),
+    ):
+        refs, _traces, summary = resolve_documentary_references(
+            forensic,
+            client=fake_client,
+            model_name="gemini-custom-test",
+        )
+    assert fake_client.models.generate_content.called
+    assert fake_client.models.generate_content.call_args.kwargs["model"] == "gemini-custom-test"
+    assert len(refs) == 1
+    assert "positiva" in summary.casefold()
 
 
 def test_collect_candidates_always_runs_open_tracks_despite_lens_urls():
