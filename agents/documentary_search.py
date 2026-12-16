@@ -390,10 +390,16 @@ def _plan_documentary_queries(
             "- object_query: ficha oficial del fabricante, archivo del diseñador, museo o catálogo "
             "de colección/referencia en el idioma técnico original de la manufactura o en inglés "
             '(ej. "Iittala" "Ultima Thule" "Tapio Wirkkala" glass design archive OR catalogue).\n'
-            "- hallmark_query: si hay punzón, sello, número de serie, patente o transición histórica "
-            "de taller, orienta la consulta a documentar exactamente esa marca/sello; si NO hay "
-            "punzón ni serie visible, formula una segunda vía complementaria de archivo/museo/"
-            "diseñador (sin forzar palabras de punzón inexistentes).\n\n"
+            "- hallmark_query: si serial_decoding, key_attributes o authenticity_signals contienen "
+            "identificadores técnicos literales (número de patente p. ej. US PAT 2354561 o PAT 3810750, "
+            "número de calibre, código de modelo/referencia o contraste exacto), formula una consulta "
+            "quirúrgica centrada en ese código literal + manufactura orientada a registros de patente, "
+            'fichas técnicas o archivos (p. ej. "Dunhill" "2354561" OR "3810750" patent lighter); '
+            "PROHIBIDO añadir términos divulgativos o de compraventa (dating guide, price guide, "
+            "identification guide, vintage, value, worth). Si hay punzón, sello, serie o transición "
+            "de taller sin patente/código explícito, documenta exactamente esa marca/sello; si NO hay "
+            "punzón ni serie visible, formula una segunda vía complementaria de archivo/museo/diseñador "
+            "(sin forzar palabras de punzón inexistentes).\n\n"
             f"suggested_title: {forensic.get('suggested_title') or ''}\n"
             f"category_name: {forensic.get('category_name') or ''}\n"
             f"authenticity_signals: {signals}\n"
@@ -560,21 +566,28 @@ def _candidate_shell(
     }
 
 
-def _pick_diverse(rows: list[dict], limit: int, *, seen_keys: set[str], seen_hosts: set[str]) -> list[dict]:
+def _pick_diverse(
+    rows: list[dict],
+    limit: int,
+    *,
+    seen_keys: set[str],
+    seen_hosts: set[str],
+    max_per_host: int = 1,
+) -> list[dict]:
+    host_counts: dict[str, int] = {host: max_per_host for host in seen_hosts}
     picked: list[dict] = []
-    for allow_repeat in (False, True):
-        for item in rows:
-            if len(picked) >= limit:
-                return picked
-            if item["key"] in seen_keys:
-                continue
-            if item["host"] in seen_hosts and not allow_repeat:
-                continue
-            picked.append(item)
-            seen_keys.add(item["key"])
-            seen_hosts.add(item["host"])
+    for item in rows:
         if len(picked) >= limit:
             break
+        if item["key"] in seen_keys:
+            continue
+        host = item["host"]
+        if host_counts.get(host, 0) >= max_per_host:
+            continue
+        picked.append(item)
+        seen_keys.add(item["key"])
+        seen_hosts.add(host)
+        host_counts[host] = host_counts.get(host, 0) + 1
     return picked
 
 
@@ -616,8 +629,19 @@ def _collect_candidates(
         if not row:
             return
         previous = serper_by_key.get(row["key"])
-        if previous is None or row["level"] < previous["level"]:
+        if previous is None:
             serper_by_key[row["key"]] = row
+            return
+        if row["level"] < previous["level"]:
+            serper_by_key[row["key"]] = row
+            return
+        if row["level"] == previous["level"]:
+            prev_rank = int(previous.get("rank", 999))
+            prev_track = int(previous.get("track_idx", 999))
+            new_rank = int(row.get("rank", 999))
+            new_track = int(row.get("track_idx", 999))
+            if (new_rank, new_track) < (prev_rank, prev_track):
+                serper_by_key[row["key"]] = row
 
     tracks: list[tuple[str, str]] = []
     if object_query:
@@ -628,7 +652,7 @@ def _collect_candidates(
     ):
         tracks.append(("B", hallmark_query))
 
-    for label, query in tracks[:2]:
+    for track_idx, (label, query) in enumerate(tracks[:2]):
         open_query = f"{query} {_OPEN_EXCLUSIONS}".strip()
         organic = _serper_documentary_search(
             open_query, case_id=case_id, user_email=user_email
@@ -636,21 +660,28 @@ def _collect_candidates(
         serper_calls += 1
         traces.append(f"[DOC_REF] Pista {label}: {open_query} -> {len(organic)} resultados")
         _doc_log(f"[DOC_REF] Pista {label}: {open_query} -> {len(organic)} resultados")
-        for item in organic:
-            _add_serper(
-                _candidate_shell(
-                    url=str(item.get("link") or "").strip(),
-                    title=str(item.get("title") or "").strip(),
-                    snippet=str(item.get("snippet") or "").strip(),
-                    source_name=_host(str(item.get("link") or "")),
-                    origin="serper_doc",
-                    level=1,
-                )
+        for rank, item in enumerate(organic):
+            shell = _candidate_shell(
+                url=str(item.get("link") or "").strip(),
+                title=str(item.get("title") or "").strip(),
+                snippet=str(item.get("snippet") or "").strip(),
+                source_name=_host(str(item.get("link") or "")),
+                origin="serper_doc",
+                level=1,
             )
+            if shell is None:
+                continue
+            shell["rank"] = rank
+            shell["track_idx"] = track_idx
+            _add_serper(shell)
 
     serper_rows = sorted(
         serper_by_key.values(),
-        key=lambda item: (item["level"], item["host"], item["url"]),
+        key=lambda item: (
+            item["level"],
+            int(item.get("rank", 999)),
+            int(item.get("track_idx", 999)),
+        ),
     )
     seen_keys: set[str] = set()
     seen_hosts: set[str] = set()
@@ -659,6 +690,7 @@ def _collect_candidates(
         min(_MAX_SERPER_TRACKS, _MAX_CANDIDATES),
         seen_keys=seen_keys,
         seen_hosts=seen_hosts,
+        max_per_host=1,
     )
     remaining = _MAX_CANDIDATES - len(picked)
     if remaining > 0 and lens_rows:
@@ -668,6 +700,7 @@ def _collect_candidates(
                 min(_MAX_LENS_CANDIDATES, remaining),
                 seen_keys=seen_keys,
                 seen_hosts=seen_hosts,
+                max_per_host=1,
             )
         )
     return picked[:_MAX_CANDIDATES], traces, serper_calls
@@ -694,6 +727,7 @@ def _enrich_with_excerpts(candidates: list[dict]) -> list[dict]:
 
 def _forensic_brief(forensic: dict) -> str:
     attributes = forensic.get("key_attributes") if isinstance(forensic.get("key_attributes"), dict) else {}
+    serial = forensic.get("serial_decoding") if isinstance(forensic.get("serial_decoding"), dict) else {}
     signals = forensic.get("authenticity_signals") or []
     return (
         f"suggested_title: {forensic.get('suggested_title') or ''}\n"
@@ -702,6 +736,7 @@ def _forensic_brief(forensic: dict) -> str:
         f"authenticity_signals: {signals}\n"
         f"technical_summary: {forensic.get('technical_summary') or ''}\n"
         f"key_attributes: {attributes}\n"
+        f"serial_decoding: {serial}\n"
     )
 
 
@@ -1011,16 +1046,22 @@ def _judge_documentary_candidates(
         "dedicada al punzón/sello/calibre exacto. verdict=OBJECT_PROOF o HALLMARK_PROOF.\n"
         "- Tier 2 (colección o serie oficial): página oficial de la serie/colección completa del "
         "fabricante o archivo de serie del diseñador. verdict=OBJECT_PROOF.\n"
-        "- Tier 1 (contexto documental sustantivo): exclusivamente nota o catálogo de exposición "
-        "museística que documente la pieza, o monografía/artículo de archivo dedicado al diseñador "
-        "o serie. verdict=CONTEXT_REF; prohibido Tier 2 o 3.\n"
+        "- Tier 1 (contexto documental sustantivo): la fuente debe aportar documentación "
+        "sustantiva sobre el modelo, serie, mecanismo, patente o hito técnico concreto de la pieza "
+        "peritada (exposición museística que cite el modelo/pieza, o monografía/artículo de archivo "
+        "sobre esa serie/mecanismo concreto). Si la página no trata específicamente el modelo, "
+        "mecanismo o periodo de la pieza, NO es Tier 1. verdict=CONTEXT_REF; prohibido Tier 2 o 3.\n"
         "- Tier 0 (REJECT): portadas/homepages, tiendas de terceros, subastas/marketplaces, "
         "biografías generales sin modelo concreto, u otro modelo/serie distinto; también "
         "páginas-listado, guías generales o enciclopedias multimodelo que agrupan decenas de "
         "modelos/series de una marca donde la pieza peritada solo aparece como mención de una línea "
         "o pie de foto sin ficha ni desarrollo técnico propio (esto NO excluye registros técnicos "
         "especializados de punzones/sellos que documenten el punzón concreto de la pieza: "
-        "HALLMARK_PROOF).\n"
+        "HALLMARK_PROOF); rechaza páginas de historia general de la marca, cronologías "
+        "institucionales, páginas heritage o about del fabricante que solo narran orígenes generales "
+        "o citan otros modelos/décadas ajenos a la pieza peritada (p. ej. historia que cita un modelo "
+        "de 1924 para un objeto de los años 50–60 sin documentar este último). Ante la duda entre "
+        "un texto histórico genérico de marca y abstenerse, emite REJECT (búsqueda negativa honesta).\n"
         "- role_label: MAYÚSCULAS breve y honesto en español (máx. 40 caracteres), p. ej. "
         "FICHA DE MUSEO, FICHA OFICIAL DE PRODUCTO, CATÁLOGO OFICIAL DE COLECCIÓN, "
         "REGISTRO DE PUNZÓN / MARCA, EXPOSICIÓN MUSEÍSTICA, MONOGRAFÍA DE ARCHIVO.\n"
@@ -1098,9 +1139,14 @@ def _plan_rescue_query(
         f"CONSULTAS PREVIAS:\n{prior_block}\n"
         f"MOTIVOS DE RECHAZO / FRACASO:\n{reject_block}\n"
         f"EXPEDIENTE:\n{_forensic_brief(forensic)}\n"
-        "Formula UNA sola consulta quirúrgica en el idioma original de la manufactura o país "
-        "del diseñador (o combinando diseñador/fábrica + tipología nativa + archivo/museo/"
-        "catálogo histórico), sin palabras de precio ni subasta y sin repetir consultas previas.\n"
+        "Si el expediente (serial_decoding/key_attributes) tiene patentes, referencias o códigos que "
+        "no se buscaron de forma literal y limpia en las consultas previas, prioriza UNA consulta "
+        "directa sobre ese código literal + manufactura orientada a patente, ficha técnica o archivo "
+        "(PROHIBIDO dating guide, price guide, identification guide, vintage, value, worth). "
+        "En caso contrario, formula UNA sola consulta quirúrgica en el idioma original de la "
+        "manufactura o país del diseñador (o combinando diseñador/fábrica + tipología nativa + "
+        "archivo/museo/catálogo histórico), sin palabras de precio ni subasta y sin repetir "
+        "consultas previas.\n"
         'Devuelve SOLO JSON {"rescue_query":"..."}'
     )
     payload = _gemini_json(
@@ -1394,20 +1440,20 @@ def _prune_v31_tier1_padding(dump: dict) -> bool:
 
 
 def _has_current_documentary_pass(dump: dict) -> bool:
-    """Omite re-ejecución si hay prueba verificada con jerarquía v3 (tier >= 1)."""
+    """Omite re-ejecución si hay prueba oficial verificada (verified_by_judge y evidence_tier >= 2)."""
     existing = dump.get("documentary_references") or []
     if not isinstance(existing, list):
         return False
     for item in existing:
         if isinstance(item, DocumentaryReference):
-            if item.verified_by_judge and _clamp_tier(item.evidence_tier) >= 1:
+            if item.verified_by_judge and _clamp_tier(item.evidence_tier) >= 2:
                 return True
             continue
         if not isinstance(item, dict):
             continue
         if not bool(item.get("verified_by_judge")):
             continue
-        if _clamp_tier(item.get("evidence_tier")) >= 1:
+        if _clamp_tier(item.get("evidence_tier")) >= 2:
             return True
     return False
 

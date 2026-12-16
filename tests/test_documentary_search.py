@@ -13,7 +13,9 @@ from agents.documentary_search import (
     _documentary_models_from_rows,
     _extract_internal_drilldown_candidates,
     _fetch_documentary_excerpt,
+    _forensic_brief,
     _has_current_documentary_pass,
+    _pick_diverse,
     _is_blocked_documentary_url,
     _judge_documentary_candidates,
     _normalize_judge_row,
@@ -200,6 +202,122 @@ def test_collect_candidates_always_runs_open_tracks_despite_lens_urls():
     assert "serper_doc" in origins
     lens_count = sum(1 for row in rows if row["origin"] == "lens")
     assert lens_count <= 2
+
+
+def test_forensic_brief_includes_serial_decoding():
+    forensic = _base_forensic(
+        serial_decoding={
+            "patent_numbers": ["US PAT 2354561", "PAT 3810750"],
+            "decoded_series": "Rollagas 1950s",
+        }
+    )
+    brief = _forensic_brief(forensic)
+    assert "serial_decoding:" in brief
+    assert "2354561" in brief
+    assert "3810750" in brief
+
+
+def test_collect_candidates_max_one_per_host_and_organic_serper_order():
+    organic_a = [
+        {
+            "link": f"https://www.picclick.fr/item/{index}",
+            "title": f"Picclick {index}",
+            "snippet": f"snippet {index}",
+        }
+        for index in range(4)
+    ]
+    organic_b = [
+        {
+            "link": "https://www.dunhill.com/en/collection/rollagas",
+            "title": "Rollagas collection",
+            "snippet": "official",
+        },
+        {
+            "link": "https://patents.google.com/patent/US2354561",
+            "title": "Patent 2354561",
+            "snippet": "lighter mechanism",
+        },
+    ]
+    call_index = {"n": 0}
+
+    def _fake_serper(query, **_kwargs):
+        call_index["n"] += 1
+        return organic_a if call_index["n"] == 1 else organic_b
+
+    with patch(
+        "agents.documentary_search._serper_documentary_search",
+        side_effect=_fake_serper,
+    ):
+        rows, _traces, _calls = _collect_candidates(
+            {},
+            lens_visual_matches=[],
+            object_query="Dunhill Rollagas query A",
+            hallmark_query="Dunhill patent 2354561 query B",
+            case_id=None,
+            user_email=None,
+        )
+    serper_rows = [row for row in rows if row["origin"] == "serper_doc"]
+    picclick = [row for row in serper_rows if row["host"] == "picclick.fr"]
+    assert len(picclick) == 1
+    assert len(serper_rows) == 3
+    hosts = [row["host"] for row in serper_rows]
+    assert hosts[0] == "picclick.fr"
+    assert "dunhill.com" in hosts
+    assert "patents.google.com" in hosts
+    assert serper_rows[0]["rank"] == 0
+    assert serper_rows[0]["track_idx"] == 0
+
+
+def test_pick_diverse_never_exceeds_max_per_host_without_second_pass():
+    rows = [
+        {"key": f"k{i}", "host": "repeat.example.org", "url": f"https://repeat.example.org/{i}"}
+        for i in range(4)
+    ] + [{"key": "k-other", "host": "other.example.org", "url": "https://other.example.org/1"}]
+    picked = _pick_diverse(rows, 8, seen_keys=set(), seen_hosts=set(), max_per_host=1)
+    assert len(picked) == 2
+    assert sum(1 for row in picked if row["host"] == "repeat.example.org") == 1
+
+
+def test_judge_prompt_rejects_brand_heritage_and_institutional_history():
+    forensic = _base_forensic()
+    candidates = [
+        {
+            "url": "https://www.dunhill.com/en/about/heritage",
+            "title": "Our Heritage",
+            "snippet": "Since 1907",
+            "source_name": "dunhill.com",
+            "origin": "serper_doc",
+            "level": 1,
+            "host": "dunhill.com",
+            "key": "https://dunhill.com/en/about/heritage",
+            "fetch_status": "ok",
+            "excerpt": "Brand history timeline across decades.",
+        }
+    ]
+    captured: dict[str, str] = {}
+
+    def _capture_gemini(*_args, **kwargs):
+        captured["prompt"] = str(kwargs.get("prompt") or "")
+        return []
+
+    with (
+        patch("agents.documentary_search._gemini_json", side_effect=_capture_gemini),
+        patch(
+            "agents.documentary_search._resolve_client",
+            return_value=MagicMock(),
+        ),
+    ):
+        _judge_documentary_candidates(
+            forensic,
+            candidates,
+            client=MagicMock(),
+            case_id=None,
+            user_email=None,
+        )
+    prompt = captured.get("prompt", "")
+    assert "heritage" in prompt.casefold()
+    assert "about" in prompt.casefold()
+    assert "cronolog" in prompt.casefold()
 
 
 def test_fetch_documentary_excerpt_strips_chrome_and_returns_text():
@@ -475,7 +593,7 @@ def test_rank_keeps_at_most_one_tier1_when_only_context_exists():
     assert picked[0]["evidence_tier"] == 1
 
 
-def test_has_current_documentary_pass_requires_tier_at_least_one():
+def test_has_current_documentary_pass_requires_tier_at_least_two():
     legacy = _base_forensic(
         documentary_references=[
             {
@@ -487,6 +605,17 @@ def test_has_current_documentary_pass_requires_tier_at_least_one():
         ]
     )
     assert _has_current_documentary_pass(legacy) is False
+    tier1_context = _base_forensic(
+        documentary_references=[
+            {
+                "url": "https://www.emmamuseum.fi/en/exhibitions/glass",
+                "verified_by_judge": True,
+                "evidence_tier": 1,
+                "evidence_quote": "context only",
+            }
+        ]
+    )
+    assert _has_current_documentary_pass(tier1_context) is False
     modern = _base_forensic(
         documentary_references=[
             {
