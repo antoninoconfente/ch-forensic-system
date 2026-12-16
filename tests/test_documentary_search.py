@@ -16,6 +16,7 @@ from agents.documentary_search import (
     _has_current_documentary_pass,
     _is_blocked_documentary_url,
     _judge_documentary_candidates,
+    _normalize_judge_row,
     _rank_and_select_approved,
     _resolve_model_name,
     _sanitize_documentary_url,
@@ -323,6 +324,118 @@ def test_rank_by_tier_excludes_context_when_two_strong_proofs_exist():
     hosts = {row["host"] for row in picked}
     assert "emmamuseum.fi" not in hosts
     assert hosts == {"britishmuseum.org", "iittala.com"}
+
+
+def test_rank_no_tier1_padding_when_one_tier3_exists():
+    approved = [
+        {
+            "url": "https://collections.vam.ac.uk/item/O999/ultima-thule/",
+            "key": "k2",
+            "host": "collections.vam.ac.uk",
+            "evidence_tier": 3,
+            "reference_type": "museum_archive",
+            "evidence_scope": "object_proof",
+            "role_label": "FICHA DE MUSEO",
+            "title": "V&A object",
+            "source_name": "collections.vam.ac.uk",
+            "origin": "serper_doc",
+            "verification_note": "ficha",
+            "evidence_quote": "cita vam",
+        },
+        {
+            "url": "https://www.emmamuseum.fi/en/exhibitions/glass",
+            "key": "k1",
+            "host": "emmamuseum.fi",
+            "evidence_tier": 1,
+            "reference_type": "museum_archive",
+            "evidence_scope": "context_reference",
+            "role_label": "EXPOSICIÓN MUSEÍSTICA",
+            "title": "Expo",
+            "source_name": "emmamuseum.fi",
+            "origin": "serper_doc",
+            "verification_note": "contexto",
+            "evidence_quote": "cita expo",
+        },
+    ]
+    picked = _rank_and_select_approved(approved, 2)
+    assert len(picked) == 1
+    assert picked[0]["host"] == "collections.vam.ac.uk"
+    assert picked[0]["evidence_tier"] == 3
+
+
+def test_normalize_judge_row_rejects_explicit_evidence_tier_zero():
+    row = {
+        "url": "https://example.com/list/all-models",
+        "title": "List",
+        "source_name": "example.com",
+        "origin": "serper_doc",
+        "host": "example.com",
+        "key": "k",
+    }
+    item = {
+        "verdict": "OBJECT_PROOF",
+        "evidence_tier": 0,
+        "evidence_quote": "brief mention in a long list",
+        "reference_type": "official_catalog",
+    }
+    assert _normalize_judge_row(item, row) is None
+
+
+def test_backfill_prunes_tier1_padding_when_tier3_present_without_serper():
+    mixed = _base_forensic(
+        documentary_references=[
+            {
+                "url": "https://collections.vam.ac.uk/item/O123/plate/",
+                "title": "V&A plate",
+                "source_name": "collections.vam.ac.uk",
+                "reference_type": "museum_archive",
+                "origin": "serper_doc",
+                "verified_by_judge": True,
+                "evidence_tier": 3,
+                "evidence_quote": "Raynaud plate museum ficha",
+                "evidence_scope": "object_proof",
+                "role_label": "FICHA DE MUSEO",
+            },
+            {
+                "url": "https://www.emmamuseum.fi/en/exhibitions/porcelain",
+                "title": "Exhibition note",
+                "source_name": "emmamuseum.fi",
+                "reference_type": "museum_archive",
+                "origin": "serper_doc",
+                "verified_by_judge": True,
+                "evidence_tier": 1,
+                "evidence_quote": "Mentions Raynaud in passing",
+                "evidence_scope": "context_reference",
+                "role_label": "EXPOSICIÓN MUSEÍSTICA",
+            },
+        ],
+        documentary_search_summary=(
+            "Búsqueda documental positiva: 2 prueba(s) verificada(s) (context_reference, object_proof)."
+        ),
+        global_audit_trail=[],
+    )
+    with (
+        patch(
+            "agents.documentary_search.resolve_documentary_references",
+            side_effect=AssertionError("no debe re-ejecutar búsqueda"),
+        ),
+        patch(
+            "agents.documentary_search._serper_documentary_search",
+            side_effect=AssertionError("no debe llamar Serper"),
+        ),
+        patch(
+            "agents.documentary_search._gemini_json",
+            side_effect=AssertionError("no debe llamar Gemini"),
+        ),
+    ):
+        updated = backfill_documentary_references(mixed)
+    assert updated is not None
+    refs = updated["documentary_references"]
+    assert len(refs) == 1
+    assert refs[0]["evidence_tier"] == 3
+    assert "vam.ac.uk" in refs[0]["url"]
+    assert any("Poda v3.1" in line for line in updated["global_audit_trail"])
+    assert "1 prueba(s)" in updated["documentary_search_summary"]
 
 
 def test_rank_keeps_at_most_one_tier1_when_only_context_exists():

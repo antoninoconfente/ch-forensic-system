@@ -864,11 +864,6 @@ def _rank_and_select_approved(approved: list[dict], max_refs: int) -> list[dict]
             _take(tier2plus, allow_repeat_host=allow_repeat)
             if len(picked) >= max_refs:
                 break
-        if len(picked) < max_refs and tier1:
-            for allow_repeat in (False, True):
-                _take(tier1, allow_repeat_host=allow_repeat)
-                if len(picked) >= max_refs:
-                    break
         return picked[:max_refs]
 
     if tier1:
@@ -905,10 +900,17 @@ def _normalize_judge_row(item: dict, row: dict) -> dict | None:
     quote = str(item.get("evidence_quote") or "").strip()[:_QUOTE_MAX]
     ref_type = str(item.get("reference_type") or "").strip()
     role_label = str(item.get("role_label") or "").strip()[:_ROLE_LABEL_MAX]
-    try:
-        tier = int(item.get("evidence_tier"))
-    except (TypeError, ValueError):
-        tier = 0
+    raw_tier = item.get("evidence_tier")
+    tier_missing = raw_tier is None
+    tier = 0
+    if raw_tier is not None:
+        try:
+            tier = int(raw_tier)
+            if tier <= 0:
+                return None
+        except (TypeError, ValueError):
+            tier_missing = True
+            tier = 0
 
     if verdict == "REJECT":
         return None
@@ -922,7 +924,7 @@ def _normalize_judge_row(item: dict, row: dict) -> dict | None:
             ref_type = "museum_archive"
     elif verdict in {"OBJECT_PROOF", "HALLMARK_PROOF"}:
         scope = "object_proof" if verdict == "OBJECT_PROOF" else "hallmark_proof"
-        if tier <= 0:
+        if tier_missing:
             tier = 2
         elif tier not in {1, 2, 3}:
             tier = 2
@@ -1009,14 +1011,19 @@ def _judge_documentary_candidates(
         "dedicada al punzón/sello/calibre exacto. verdict=OBJECT_PROOF o HALLMARK_PROOF.\n"
         "- Tier 2 (colección o serie oficial): página oficial de la serie/colección completa del "
         "fabricante o archivo de serie del diseñador. verdict=OBJECT_PROOF.\n"
-        "- Tier 1 (contexto documental verificable): nota de exposición museística, monografía o "
-        "entrada enciclopédica multimodelo con mención verificable a la pieza/serie. "
-        "verdict=CONTEXT_REF; prohibido Tier 2 o 3.\n"
+        "- Tier 1 (contexto documental sustantivo): exclusivamente nota o catálogo de exposición "
+        "museística que documente la pieza, o monografía/artículo de archivo dedicado al diseñador "
+        "o serie. verdict=CONTEXT_REF; prohibido Tier 2 o 3.\n"
         "- Tier 0 (REJECT): portadas/homepages, tiendas de terceros, subastas/marketplaces, "
-        "biografías generales sin modelo concreto, u otro modelo/serie distinto.\n"
+        "biografías generales sin modelo concreto, u otro modelo/serie distinto; también "
+        "páginas-listado, guías generales o enciclopedias multimodelo que agrupan decenas de "
+        "modelos/series de una marca donde la pieza peritada solo aparece como mención de una línea "
+        "o pie de foto sin ficha ni desarrollo técnico propio (esto NO excluye registros técnicos "
+        "especializados de punzones/sellos que documenten el punzón concreto de la pieza: "
+        "HALLMARK_PROOF).\n"
         "- role_label: MAYÚSCULAS breve y honesto en español (máx. 40 caracteres), p. ej. "
         "FICHA DE MUSEO, FICHA OFICIAL DE PRODUCTO, CATÁLOGO OFICIAL DE COLECCIÓN, "
-        "REGISTRO DE PUNZÓN / MARCA, EXPOSICIÓN MUSEÍSTICA, REFERENCIA ENCICLOPÉDICA.\n"
+        "REGISTRO DE PUNZÓN / MARCA, EXPOSICIÓN MUSEÍSTICA, MONOGRAFÍA DE ARCHIVO.\n"
         "- evidence_quote debe ser cita verificable del texto entregado; NUNCA inventada.\n\n"
         f"EXPEDIENTE:\n{_forensic_brief(forensic)}\n"
         + "\n".join(candidate_blocks)
@@ -1317,6 +1324,75 @@ def resolve_documentary_references(
     return refs, traces, search_summary
 
 
+_DOC_REF_PRUNE_V31_TRACE = (
+    "[DOC_REF] Poda v3.1: descartada referencia Tier 1 de relleno al existir prueba primaria (Tier >= 2)."
+)
+
+
+def _stored_ref_tier(item: object) -> int:
+    if isinstance(item, DocumentaryReference):
+        return _clamp_tier(item.evidence_tier)
+    if isinstance(item, dict):
+        return _clamp_tier(item.get("evidence_tier"))
+    return 0
+
+
+def _prune_v31_tier1_padding(dump: dict) -> bool:
+    refs = dump.get("documentary_references") or []
+    if not isinstance(refs, list) or not refs:
+        return False
+    has_tier2plus = False
+    has_tier1 = False
+    for item in refs:
+        if isinstance(item, DocumentaryReference):
+            if not item.verified_by_judge:
+                continue
+        elif isinstance(item, dict):
+            if not bool(item.get("verified_by_judge")):
+                continue
+        else:
+            continue
+        tier = _stored_ref_tier(item)
+        if tier >= 2:
+            has_tier2plus = True
+        elif tier == 1:
+            has_tier1 = True
+    if not (has_tier2plus and has_tier1):
+        return False
+    kept = [item for item in refs if _stored_ref_tier(item) >= 2]
+    if len(kept) == len(refs):
+        return False
+    serialized: list = []
+    for item in kept:
+        if isinstance(item, DocumentaryReference):
+            serialized.append(item.model_dump(mode="json"))
+        elif isinstance(item, dict):
+            serialized.append(dict(item))
+        else:
+            serialized.append(item)
+    dump["documentary_references"] = serialized
+    summary = str(dump.get("documentary_search_summary") or "")
+    new_count = len(kept)
+    if summary:
+        match = re.search(r"(\d+)\s+prueba\(s\)", summary)
+        if match and int(match.group(1)) != new_count:
+            dump["documentary_search_summary"] = re.sub(
+                r"\d+\s+prueba\(s\)",
+                f"{new_count} prueba(s)",
+                summary,
+                count=1,
+            )
+    trail = [
+        str(line).strip()
+        for line in (dump.get("global_audit_trail") or [])
+        if str(line).strip()
+    ]
+    if _DOC_REF_PRUNE_V31_TRACE not in trail:
+        trail.append(_DOC_REF_PRUNE_V31_TRACE)
+    dump["global_audit_trail"] = trail
+    return True
+
+
 def _has_current_documentary_pass(dump: dict) -> bool:
     """Omite re-ejecución si hay prueba verificada con jerarquía v3 (tier >= 1)."""
     existing = dump.get("documentary_references") or []
@@ -1353,6 +1429,7 @@ def backfill_documentary_references(
     else:
         return None
     if _has_current_documentary_pass(dump):
+        _prune_v31_tier1_padding(dump)
         return dump
     refs, lines, search_summary = resolve_documentary_references(
         dump,
