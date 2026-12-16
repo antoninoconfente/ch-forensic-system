@@ -28,7 +28,7 @@ from agents.schemas import (
     serial_decoding_dict,
 )
 from utils.audit_trail import propagate_audit_trail_to_root, sync_master_global_audit_trail
-from utils.expedient_workflow import apply_expedient_state_transition
+from utils.expedient_workflow import apply_expedient_state_transition, market_valuation_is_computed
 from utils.parsers import pending_actionable_requests
 from agents.rag_interceptor import (
     build_gallery_precedents_context_block,
@@ -45,6 +45,7 @@ from utils.rfi_workflow import (
     build_rfi_pause_dictamen,
     build_resolved_requests_context_block,
     clear_rfi_pause_from_metadata,
+    get_expedient_rfi_snapshot,
 )
 from utils.expert_evidence import (
     build_expert_resolution_prompt_block,
@@ -1633,10 +1634,17 @@ class ExpertCouncilOrchestrator:
         expert_directive = build_expert_resolution_prompt_block(expert_entries)
         clean_user_notes = context_notes
         ai_connection_errors: list[str] = []
-        pending_recalc = pending_actionable_requests(metadata, dictamen_text)
+        valuation_preserved_from_prior = False
+        rfi_snapshot = get_expedient_rfi_snapshot(
+            metadata,
+            dictamen_text,
+            metadata.get("question_answers"),
+        )
+        pending_recalc = list(rfi_snapshot.get("pending_requests") or [])
+        rfi_blocked = bool(rfi_snapshot.get("is_paused")) and not expert_directive and not force_bypass
 
         # Bloqueo solo si no hay override manual y no hay evidencia
-        if pending_recalc and not expert_directive and not force_bypass:
+        if rfi_blocked:
             _council_log(
                 f"[RFI] Recálculo mercado bloqueado — {len(pending_recalc)} expert_request(s) pendientes sin respuesta"
             )
@@ -1647,6 +1655,12 @@ class ExpertCouncilOrchestrator:
                 "orchestrator_halt": "RFI",
                 "global_audit_trail": metadata.get("global_audit_trail"),
                 "master_global_audit_trail": metadata.get("master_global_audit_trail"),
+                "pending_rfi_questions": [
+                    expert_request_direct_question(rec)
+                    for rec in pending_recalc
+                    if expert_request_direct_question(rec)
+                ],
+                "valuation_preserved_from_prior": False,
                 **_rfi_contract(
                     workflow_state=WORKFLOW_AWAITING_EXPERT,
                     status="awaiting_expert",
@@ -1715,11 +1729,35 @@ class ExpertCouncilOrchestrator:
         market_report: MarketValuationReport | None = market_model
         if market_report is not None and prior_market:
             market_report = merge_market_audit_trail(prior_market, market_report)
+        preserved_market_dump: dict | None = None
+        if market_report is not None:
+            new_dump_probe = market_report.model_dump()
+            prior_valid = isinstance(prior_market, dict) and market_valuation_is_computed(prior_market)
+            new_valid = market_valuation_is_computed(new_dump_probe)
+            if prior_valid and not new_valid:
+                valuation_preserved_from_prior = True
+                guard_line = (
+                    "[VALUATION_GUARD] Recálculo sin comparables visuales válidos: se preserva la "
+                    "valoración previa consolidada para evitar degradación a EN EVALUACIÓN."
+                )
+                preserved_market_dump = dict(prior_market)
+                mkt_trail = [
+                    str(line).strip()
+                    for line in (preserved_market_dump.get("global_audit_trail") or [])
+                    if str(line).strip()
+                ]
+                for line in new_dump_probe.get("global_audit_trail") or []:
+                    text = str(line).strip()
+                    if text and text not in mkt_trail:
+                        mkt_trail.append(text)
+                if guard_line not in mkt_trail:
+                    mkt_trail.append(guard_line)
+                preserved_market_dump["global_audit_trail"] = mkt_trail
 
         notes_for_legacy = clean_user_notes
         if expert_directive:
             notes_for_legacy = f"{expert_directive}\n\n{notes_for_legacy}"
-        if market_report is not None:
+        if market_report is not None and not valuation_preserved_from_prior:
             notes_for_legacy = _merge_market_intelligence_into_notes(notes_for_legacy, market_report)
         if web_context:
             notes_for_legacy = f"{notes_for_legacy}\n\n[CONTEXTO WEB DE MERCADO]\n{web_context}"
@@ -1729,7 +1767,12 @@ class ExpertCouncilOrchestrator:
         except Exception as exc:
             _record_ai_failure(ai_connection_errors, "Recálculo dictamen legacy", exc)
             updated_dictamen = f"[ERR] {exc}"
-        if market_report is not None and updated_dictamen and not str(updated_dictamen).startswith("[ERR"):
+        if (
+            market_report is not None
+            and updated_dictamen
+            and not str(updated_dictamen).startswith("[ERR")
+            and not valuation_preserved_from_prior
+        ):
             updated_dictamen = _append_market_dictamen(updated_dictamen, market_report)
             updated_dictamen = _inject_header_market_band(updated_dictamen, market_report)
             updated_dictamen = renumber_markdown_headers(updated_dictamen)
@@ -1737,7 +1780,18 @@ class ExpertCouncilOrchestrator:
         stored = dict(metadata)
         if updated_forensic_dump:
             stored["forensic_report"] = updated_forensic_dump
-        if market_report is not None:
+        if preserved_market_dump is not None:
+            stored["market_valuation_report"] = preserved_market_dump
+            stored.setdefault("market_valuation", preserved_market_dump)
+            guard_line = (
+                "[VALUATION_GUARD] Recálculo sin comparables visuales válidos: se preserva la "
+                "valoración previa consolidada para evitar degradación a EN EVALUACIÓN."
+            )
+            root_trail = list(stored.get("global_audit_trail") or [])
+            if guard_line not in root_trail:
+                root_trail.append(guard_line)
+            stored["global_audit_trail"] = root_trail
+        elif market_report is not None:
             stored["market_valuation_report"] = market_report.model_dump()
             stored.setdefault("market_valuation", stored["market_valuation_report"])
         if successful_queries:
@@ -1754,8 +1808,10 @@ class ExpertCouncilOrchestrator:
         sync_master_global_audit_trail(stored)
 
         refreshed_dictamen = updated_dictamen or dictamen_text
+        if valuation_preserved_from_prior:
+            refreshed_dictamen = dictamen_text
         market_dump_rec = stored.get("market_valuation_report")
-        if market_report is not None:
+        if market_report is not None and not valuation_preserved_from_prior:
             market_dump_rec = market_report.model_dump()
         market_closed = market_report is not None and refreshed_dictamen and not str(
             refreshed_dictamen
@@ -1817,4 +1873,10 @@ class ExpertCouncilOrchestrator:
             "master_global_audit_trail": stored.get("master_global_audit_trail"),
             "successful_queries": stored.get("successful_queries"),
             "ai_connection_errors": ai_connection_errors,
+            "valuation_preserved_from_prior": valuation_preserved_from_prior,
+            "pending_rfi_questions": [
+                expert_request_direct_question(rec)
+                for rec in pending_recalc
+                if expert_request_direct_question(rec)
+            ],
         }

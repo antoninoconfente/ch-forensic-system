@@ -466,6 +466,7 @@ class MarketIntelligenceAgent:
                 user_email=resolved_email,
                 lens_visual_matches=lens_visual_matches,
                 evidence_image_paths=evidence_image_paths,
+                search_tool=search_tool,
             )
             if self._api_metrics_buffer:
                 trail = append_api_metrics_lines(report.global_audit_trail, list(self._api_metrics_buffer))
@@ -549,6 +550,120 @@ class MarketIntelligenceAgent:
         excerpt = " ".join(str(text or "").split())[:280]
         return f"[EXISTENCE_PIVOT] Consulta documental: {query}. Resultado: {excerpt or 'sin texto'}"
 
+    def _visual_mismatch_rejection_summary(self, comparables: list[MarketComparable]) -> str:
+        lines: list[str] = []
+        for comp in comparables or []:
+            if str(comp.visual_verdict or "").strip().upper() != "VISUAL_MISMATCH":
+                continue
+            title = str(comp.title or comp.url or "Comparable").strip()
+            reason = str(
+                comp.visual_audit_note or comp.what_differs or ""
+            ).strip()
+            lines.append(f"- {title}: {reason or 'descarte visual'}")
+        return "\n".join(lines[:12]) if lines else "- Sin detalle de rechazo"
+
+    def _merge_audit_trail_prefixes(
+        self,
+        primary: list[str],
+        secondary: list[str],
+        prefixes: tuple[str, ...],
+    ) -> list[str]:
+        merged = list(primary)
+        seen = set(merged)
+        for line in secondary:
+            text = str(line or "").strip()
+            if not text or not any(text.startswith(prefix) for prefix in prefixes):
+                continue
+            if text not in seen:
+                merged.append(text)
+                seen.add(text)
+        return merged
+
+    def _run_visual_mismatch_rescue(
+        self,
+        report: MarketValuationReport,
+        handoff: dict,
+        *,
+        search_tool,
+        case_id: str,
+        user_email: str | None,
+        lens_visual_matches: list[dict] | None,
+        evidence_image_paths: list[str] | None,
+    ) -> MarketValuationReport:
+        rejection_summary = self._visual_mismatch_rejection_summary(
+            list(report.external_comparables or [])
+        )
+        system = (
+            "Eres el analista de mercado senior de Curiosities Hunter. "
+            "La primera ronda de comparables externos fue rechazada por el Juez Visual. "
+            "Ejecuta UNA sola ronda de búsqueda web con `search_live_auction_records` (máximo 2 consultas) "
+            "para hallar lotes o anuncios que eviten exactamente esos errores (forma, material, "
+            "completitud del conjunto, perfil correcto frente a lote mixto). "
+            "Devuelve SOLO JSON válido MarketValuationReport con external_comparables renovados. "
+            "No reutilices URLs ya rechazadas.\n\n"
+            f"{MARKET_COMPARABLE_STRUCTURE_DIRECTIVE}\n\n"
+            f"{STRICT_PLAIN_TEXT_OUTPUT_DIRECTIVE}\n\n"
+            f"{GLOBAL_AUDIT_TRAIL_JSON_HINT}"
+        )
+        prompt = (
+            f"Caso activo: {case_id}\n"
+            f"Paquete forense:\n{json.dumps(handoff, ensure_ascii=False)}\n\n"
+            f"MOTIVOS DE RECHAZO VISUAL (evitar):\n{rejection_summary}\n\n"
+            f"Informe previo (referencia, sustituye external_comparables):\n"
+            f"{json.dumps(report.model_dump(), ensure_ascii=False)}"
+        )
+        raw = self._generate_json(
+            system,
+            prompt,
+            search_tool=search_tool,
+            case_id=case_id,
+            user_email=user_email,
+            use_tools=True,
+        )
+        if not raw:
+            raise ValueError("rescate visual sin JSON")
+        rescue_report = MarketValuationReport.model_validate(json.loads(_strip_json_fence(raw)))
+        rescue_report = self._sanitize_comparable_urls(rescue_report)
+        rescue_report = self._apply_price_type_guards(rescue_report)
+        rescue_judged, rescue_visual_lines = run_visual_judge(
+            list(rescue_report.external_comparables or []),
+            evidence_image_paths=evidence_image_paths,
+            lens_visual_matches=lens_visual_matches,
+            observed_urls=self._observed_serper_urls,
+            handoff=handoff,
+            client=self.client,
+            model_name=self.model_name,
+            case_id=case_id,
+            user_email=user_email,
+            serper_thumbnails=self._observed_serper_thumbnails,
+        )
+        rescue_anchor = compute_statistical_anchor(rescue_judged)
+        trail = list(report.global_audit_trail or [])
+        for line in rescue_visual_lines:
+            if line not in trail:
+                trail.append(line)
+        prefix_merge = self._merge_audit_trail_prefixes(
+            trail,
+            list(rescue_report.global_audit_trail or []),
+            ("[VISUAL_JUDGE]", "[URL_GUARD]", "[PRICE_TYPE_GUARD]"),
+        )
+        if int(rescue_anchor.get("valid_count") or 0) > 0:
+            valid_n = int(rescue_anchor["valid_count"])
+            prefix_merge.append(
+                f"[VISUAL_RESCUE] Ronda de rescate visual completada: {valid_n} comparable(s) válidos recuperados."
+            )
+            adopted = rescue_report.model_copy(
+                update={
+                    "external_comparables": rescue_judged,
+                    "global_audit_trail": prefix_merge,
+                }
+            )
+            return adopted
+        prefix_merge.append(
+            "[VISUAL_RESCUE] Ronda de rescate visual ejecutada sin nuevos comparables válidos."
+        )
+        return report.model_copy(update={"global_audit_trail": prefix_merge})
+
     def _self_audit_report(
         self,
         report: MarketValuationReport,
@@ -623,6 +738,7 @@ class MarketIntelligenceAgent:
         user_email: str | None,
         lens_visual_matches: list[dict] | None = None,
         evidence_image_paths: list[str] | None = None,
+        search_tool=None,
     ) -> MarketValuationReport:
         report = self._sanitize_comparable_urls(report)
         report = self._apply_price_type_guards(report)
@@ -652,6 +768,36 @@ class MarketIntelligenceAgent:
             if line not in trail:
                 trail.append(line)
         report = report.model_copy(update={"external_comparables": judged, "global_audit_trail": trail})
+        preliminary = compute_statistical_anchor(report.external_comparables)
+        mismatch_present = any(
+            str(comp.visual_verdict or "").strip().upper() == "VISUAL_MISMATCH"
+            for comp in report.external_comparables or []
+        )
+        if (
+            int(preliminary.get("valid_count") or 0) == 0
+            and mismatch_present
+            and search_tool is not None
+            and self.client is not None
+        ):
+            try:
+                report = self._run_visual_mismatch_rescue(
+                    report,
+                    handoff,
+                    search_tool=search_tool,
+                    case_id=case_id,
+                    user_email=user_email,
+                    lens_visual_matches=lens_visual_matches,
+                    evidence_image_paths=evidence_image_paths,
+                )
+            except Exception as exc:
+                _market_log(f"[MERCADO] Rescate visual omitido: {exc}")
+                fail_trail = list(report.global_audit_trail or [])
+                rescue_fail = (
+                    "[VISUAL_RESCUE] Ronda de rescate visual ejecutada sin nuevos comparables válidos."
+                )
+                if rescue_fail not in fail_trail:
+                    fail_trail.append(rescue_fail)
+                report = report.model_copy(update={"global_audit_trail": fail_trail})
         preliminary = compute_statistical_anchor(report.external_comparables)
         existence_note = ""
         if preliminary["exact_count"] == 0 and preliminary["close_count"] == 0:

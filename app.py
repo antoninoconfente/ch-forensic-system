@@ -2559,12 +2559,27 @@ def index_page():
                                         stored.get("dictamen_text") or dictamen_text,
                                         evidence_paths,
                                     )
-                                safe_ui_notify(
-                                    "Hay peticiones RFI pendientes en la Mesa de Auditoría. "
-                                    "La tasación permanece en pausa.",
-                                    type="warning",
-                                    timeout=10000,
-                                )
+                                pending_qs = [
+                                    str(q).strip()
+                                    for q in (result.get("pending_rfi_questions") or [])
+                                    if str(q).strip()
+                                ]
+                                if pending_qs:
+                                    total = len(pending_qs)
+                                    preview = " · ".join(pending_qs[:2])
+                                    if total > 2:
+                                        preview = f"{preview} (+{total - 2} más)"
+                                    rfi_msg = (
+                                        f"Tasación en pausa: {total} petición(es) RFI pendiente(s). "
+                                        f"{preview}. Resuélvelas en Pestaña II · Mesa de Auditoría "
+                                        "o usa Forzar tasación sin datos del perito."
+                                    )
+                                else:
+                                    rfi_msg = (
+                                        "Hay peticiones RFI pendientes en la Mesa de Auditoría. "
+                                        "La tasación permanece en pausa."
+                                    )
+                                safe_ui_notify(rfi_msg, type="warning", timeout=10000)
                                 return
                             updated = result.get("dictamen_text") or ""
                             if updated and not str(updated).startswith("[ERR") and not str(updated).startswith("Error"):
@@ -2578,7 +2593,16 @@ def index_page():
                                     stored["master_global_audit_trail"] = result["master_global_audit_trail"]
                                 if result.get("global_audit_trail"):
                                     stored["global_audit_trail"] = result["global_audit_trail"]
-                                for key in ("status", "workflow_state", "rfi_bypassed"):
+                                for key in (
+                                    "status",
+                                    "workflow_state",
+                                    "rfi_bypassed",
+                                    "market_value_range",
+                                    "market_valuation_low",
+                                    "market_valuation_high",
+                                    "min_price",
+                                    "max_price",
+                                ):
                                     if result.get(key) not in (None, ""):
                                         stored[key] = result.get(key)
                                 propagate_audit_trail_to_root(stored)
@@ -2596,10 +2620,17 @@ def index_page():
                                         evidence_paths,
                                     )
                                 set_case_dictamen_override(state, case_id, updated)
-                                safe_ui_notify(
-                                    "¡Tasación y estrategia de mercado actualizadas!",
-                                    type="positive",
-                                )
+                                if result.get("valuation_preserved_from_prior"):
+                                    safe_ui_notify(
+                                        "No se hallaron nuevos comparables visuales equivalentes en esta "
+                                        "consulta; se mantiene la valoración consolidada previa.",
+                                        type="warning",
+                                    )
+                                else:
+                                    safe_ui_notify(
+                                        "¡Tasación y estrategia de mercado actualizadas!",
+                                        type="positive",
+                                    )
                             else:
                                 notify_ai_error(str(updated or "No se pudo actualizar la tasación."))
                         finally:
