@@ -9,7 +9,7 @@ import re
 import time
 from datetime import datetime
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from google import genai
@@ -137,8 +137,41 @@ _OPEN_EXCLUSIONS = (
     "-site:1stdibs.com -site:pinterest.com"
 )
 _REF_TYPES = {"official_catalog", "museum_archive", "pattern_catalog", "hallmark_registry"}
-_SCOPE_RANK = {"object_proof": 0, "hallmark_proof": 1}
+_TYPE_PRIORITY = {
+    "museum_archive": 0,
+    "official_catalog": 1,
+    "hallmark_registry": 2,
+    "pattern_catalog": 3,
+}
+_SCOPE_RANK = {"object_proof": 0, "hallmark_proof": 1, "context_reference": 2}
 _JUDGE_LIST_KEYS = ("verdicts", "results", "items", "candidates", "evaluations")
+_TRACKING_QUERY_EXACT = {
+    "srsltid",
+    "gclid",
+    "fbclid",
+    "msclkid",
+    "mc_cid",
+    "mc_eid",
+    "igshid",
+}
+_DRILL_NAV_DROP = frozenset(
+    {
+        "cart",
+        "login",
+        "privacy",
+        "cookie",
+        "contact",
+        "account",
+        "about",
+        "help",
+        "support",
+        "signin",
+        "signup",
+        "register",
+        "wishlist",
+    }
+)
+_ROLE_LABEL_MAX = 40
 
 
 def _doc_log(message: str) -> None:
@@ -187,8 +220,22 @@ def _is_blocked_documentary_url(url: str) -> bool:
     return False
 
 
+def _sanitize_documentary_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return raw
+    parts = urlsplit(raw)
+    kept = [
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if key.lower() not in _TRACKING_QUERY_EXACT and not key.lower().startswith("utm_")
+    ]
+    query = urlencode(kept) if kept else ""
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
 def _url_key(url: str) -> str:
-    parts = urlsplit(str(url or "").strip())
+    parts = urlsplit(_sanitize_documentary_url(str(url or "").strip()))
     host = (parts.hostname or "").lower()
     if host.startswith("www."):
         host = host[4:]
@@ -433,7 +480,7 @@ def _strip_html_to_excerpt(raw_html: str) -> str:
     return text[:_EXCERPT_CHARS]
 
 
-def _fetch_documentary_excerpt(url: str) -> tuple[str, str]:
+def _fetch_documentary_page(url: str) -> tuple[str, str, str]:
     try:
         with requests.get(
             url,
@@ -443,15 +490,15 @@ def _fetch_documentary_excerpt(url: str) -> tuple[str, str]:
         ) as response:
             status = int(response.status_code)
             if status in {403, 429}:
-                return "blocked_snippet_only", ""
+                return "blocked_snippet_only", "", ""
             if status in {404, 410, 451} or 500 <= status < 600:
-                return "dead", ""
+                return "dead", "", ""
             if not (200 <= status < 400):
-                return "dead", ""
+                return "dead", "", ""
             content_type = str(response.headers.get("Content-Type") or "").lower()
             path = (urlsplit(url).path or "").lower()
             if "application/pdf" in content_type or path.endswith(".pdf"):
-                return "pdf_snippet_only", ""
+                return "pdf_snippet_only", "", ""
             chunks: list[bytes] = []
             total = 0
             for chunk in response.iter_content(8192):
@@ -469,14 +516,19 @@ def _fetch_documentary_excerpt(url: str) -> tuple[str, str]:
                 decoded = raw.decode("utf-8", errors="replace")
             excerpt = _strip_html_to_excerpt(decoded)
             if not excerpt:
-                return "dead", ""
-            return "ok", excerpt
+                return "dead", "", ""
+            return "ok", excerpt, decoded
     except requests.exceptions.Timeout:
-        return "blocked_snippet_only", ""
+        return "blocked_snippet_only", "", ""
     except requests.exceptions.ConnectionError:
-        return "dead", ""
+        return "dead", "", ""
     except Exception:
-        return "dead", ""
+        return "dead", "", ""
+
+
+def _fetch_documentary_excerpt(url: str) -> tuple[str, str]:
+    status, excerpt, _raw = _fetch_documentary_page(url)
+    return status, excerpt
 
 
 def _candidate_shell(
@@ -488,7 +540,7 @@ def _candidate_shell(
     origin: str,
     level: int,
 ) -> dict | None:
-    clean_url = str(url or "").strip()
+    clean_url = _sanitize_documentary_url(str(url or "").strip())
     if not clean_url.startswith(("http://", "https://")):
         return None
     if _is_blocked_documentary_url(clean_url):
@@ -624,10 +676,11 @@ def _collect_candidates(
 def _enrich_with_excerpts(candidates: list[dict]) -> list[dict]:
     live: list[dict] = []
     for row in candidates:
-        status, excerpt = _fetch_documentary_excerpt(row["url"])
+        status, excerpt, raw_html = _fetch_documentary_page(row["url"])
         row = dict(row)
         row["fetch_status"] = status
         row["excerpt"] = excerpt
+        row["raw_html"] = raw_html if status == "ok" else ""
         if status == "dead":
             _doc_log(f"[DOC_REF] Candidato muerto descartado: {row['url']}")
             continue
@@ -667,6 +720,249 @@ def _unwrap_judge_payload(payload: Any) -> list | None:
     return None
 
 
+def _clamp_tier(value: object, *, default: int = 0) -> int:
+    try:
+        tier = int(value)
+    except (TypeError, ValueError):
+        tier = default
+    return max(0, min(3, tier))
+
+
+def _drill_piece_terms(forensic: dict, object_query: str) -> list[str]:
+    terms: list[str] = []
+    for raw in (
+        forensic.get("suggested_title"),
+        forensic.get("category_name"),
+        forensic.get("item_type"),
+        object_query,
+    ):
+        text = str(raw or "").strip().casefold()
+        if not text:
+            continue
+        for token in re.split(r"[^\w\u00c0-\u024f]+", text):
+            token = token.strip()
+            if len(token) < 3 or token in {"the", "and", "for", "with"}:
+                continue
+            if token not in terms:
+                terms.append(token)
+    return terms[:12]
+
+
+def _extract_internal_drilldown_candidates(
+    parent: dict,
+    forensic: dict,
+    *,
+    object_query: str,
+    seen_keys: set[str],
+) -> list[dict]:
+    html_body = str(parent.get("raw_html") or "")
+    if not html_body:
+        return []
+    terms = _drill_piece_terms(forensic, object_query)
+    if not terms:
+        return []
+    parent_url = parent["url"]
+    parent_host = parent["host"]
+    scored: list[tuple[int, dict]] = []
+    for match in re.finditer(
+        r'<a\s+[^>]*href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>',
+        html_body,
+        flags=re.IGNORECASE,
+    ):
+        href = str(match.group(1) or "").strip()
+        anchor = re.sub(r"<[^>]+>", " ", match.group(2) or "")
+        anchor = re.sub(r"\s+", " ", html_lib.unescape(anchor)).strip().casefold()
+        if not href or href.startswith(("#", "mailto:", "javascript:", "tel:")):
+            continue
+        resolved = _sanitize_documentary_url(urljoin(parent_url, href))
+        if not resolved.startswith(("http://", "https://")):
+            continue
+        if _host(resolved) != parent_host:
+            continue
+        if _is_blocked_documentary_url(resolved):
+            continue
+        key = _url_key(resolved)
+        if key in seen_keys:
+            continue
+        path_text = (urlsplit(resolved).path or "").casefold()
+        blob = f"{path_text} {anchor}"
+        if any(token in blob for token in _DRILL_NAV_DROP):
+            continue
+        hits = sum(1 for term in terms if term in blob)
+        if hits <= 0:
+            continue
+        shell = _candidate_shell(
+            url=resolved,
+            title=anchor[:120] or parent.get("title") or parent_host,
+            snippet="",
+            source_name=parent.get("source_name") or parent_host,
+            origin=parent.get("origin") or "serper_doc",
+            level=int(parent.get("level") or 1) + 1,
+        )
+        if shell is None:
+            continue
+        shell["parent_key"] = parent["key"]
+        scored.append((hits, shell))
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["url"]))
+    picked: list[dict] = []
+    used_keys: set[str] = set()
+    for _score, row in scored:
+        if row["key"] in used_keys:
+            continue
+        picked.append(row)
+        used_keys.add(row["key"])
+        if len(picked) >= 3:
+            break
+    return picked
+
+
+def _rank_and_select_approved(approved: list[dict], max_refs: int) -> list[dict]:
+    if not approved:
+        return []
+    drop_parents: set[str] = set()
+    for item in approved:
+        if int(item.get("evidence_tier") or 0) == 3 and item.get("parent_key"):
+            drop_parents.add(str(item["parent_key"]))
+    pool = [row for row in approved if row["key"] not in drop_parents]
+    ordered = sorted(
+        pool,
+        key=lambda item: (
+            -_clamp_tier(item.get("evidence_tier"), default=0),
+            _TYPE_PRIORITY.get(str(item.get("reference_type") or ""), 9),
+            _SCOPE_RANK.get(str(item.get("evidence_scope") or ""), 9),
+            item.get("url") or "",
+        ),
+    )
+    tier2plus = [row for row in ordered if _clamp_tier(row.get("evidence_tier")) >= 2]
+    tier1 = [row for row in ordered if _clamp_tier(row.get("evidence_tier")) == 1]
+
+    picked: list[dict] = []
+    seen_keys: set[str] = set()
+    seen_hosts: set[str] = set()
+
+    def _take(rows: list[dict], *, allow_repeat_host: bool) -> None:
+        for row in rows:
+            if len(picked) >= max_refs:
+                return
+            if row["key"] in seen_keys:
+                continue
+            if row["host"] in seen_hosts and not allow_repeat_host:
+                continue
+            picked.append(row)
+            seen_keys.add(row["key"])
+            seen_hosts.add(row["host"])
+
+    if len(tier2plus) >= max_refs:
+        for allow_repeat in (False, True):
+            _take(tier2plus, allow_repeat_host=allow_repeat)
+            if len(picked) >= max_refs:
+                break
+        return picked[:max_refs]
+
+    if tier2plus:
+        for allow_repeat in (False, True):
+            _take(tier2plus, allow_repeat_host=allow_repeat)
+            if len(picked) >= max_refs:
+                break
+        if len(picked) < max_refs and tier1:
+            for allow_repeat in (False, True):
+                _take(tier1, allow_repeat_host=allow_repeat)
+                if len(picked) >= max_refs:
+                    break
+        return picked[:max_refs]
+
+    if tier1:
+        return tier1[:1]
+    return []
+
+
+def _documentary_models_from_rows(rows: list[dict]) -> list[DocumentaryReference]:
+    models: list[DocumentaryReference] = []
+    for row in rows:
+        models.append(
+            DocumentaryReference.model_validate(
+                {
+                    "url": row["url"],
+                    "title": row["title"],
+                    "source_name": row["source_name"],
+                    "reference_type": row["reference_type"],
+                    "origin": row["origin"],
+                    "verification_note": row["verification_note"],
+                    "evidence_quote": row["evidence_quote"],
+                    "evidence_scope": row["evidence_scope"],
+                    "verified_by_judge": True,
+                    "evidence_tier": _clamp_tier(row.get("evidence_tier")),
+                    "role_label": str(row.get("role_label") or "").strip()[:_ROLE_LABEL_MAX],
+                }
+            )
+        )
+    return models
+
+
+def _normalize_judge_row(item: dict, row: dict) -> dict | None:
+    verdict = str(item.get("verdict") or "").strip().upper()
+    reason = str(item.get("reason") or "").strip()
+    quote = str(item.get("evidence_quote") or "").strip()[:_QUOTE_MAX]
+    ref_type = str(item.get("reference_type") or "").strip()
+    role_label = str(item.get("role_label") or "").strip()[:_ROLE_LABEL_MAX]
+    try:
+        tier = int(item.get("evidence_tier"))
+    except (TypeError, ValueError):
+        tier = 0
+
+    if verdict == "REJECT":
+        return None
+    if not quote:
+        return None
+
+    if verdict == "CONTEXT_REF":
+        tier = 1
+        scope = "context_reference"
+        if ref_type not in _REF_TYPES:
+            ref_type = "museum_archive"
+    elif verdict in {"OBJECT_PROOF", "HALLMARK_PROOF"}:
+        scope = "object_proof" if verdict == "OBJECT_PROOF" else "hallmark_proof"
+        if tier <= 0:
+            tier = 2
+        elif tier not in {1, 2, 3}:
+            tier = 2
+        if ref_type not in _REF_TYPES:
+            ref_type = "hallmark_registry" if scope == "hallmark_proof" else "official_catalog"
+    else:
+        return None
+
+    if tier <= 0:
+        return None
+
+    note = reason or (
+        "Prueba de objeto/catálogo verificada por el Juez Documental."
+        if scope == "object_proof"
+        else (
+            "Prueba de punzón/marca verificada por el Juez Documental."
+            if scope == "hallmark_proof"
+            else "Contexto documental verificable citado por el Juez Documental."
+        )
+    )
+    approved = {
+        "url": row["url"],
+        "title": row["title"],
+        "source_name": row["source_name"],
+        "reference_type": ref_type,
+        "origin": row["origin"],
+        "verification_note": note,
+        "evidence_quote": quote,
+        "evidence_scope": scope,
+        "verified_by_judge": True,
+        "evidence_tier": tier,
+        "role_label": role_label,
+        "host": row["host"],
+        "key": row["key"],
+    }
+    if row.get("parent_key"):
+        approved["parent_key"] = row["parent_key"]
+    return approved
+
+
 def _judge_documentary_candidates(
     forensic: dict,
     candidates: list[dict],
@@ -674,9 +970,8 @@ def _judge_documentary_candidates(
     client: Any | None,
     case_id: str | None,
     user_email: str | None,
-    max_refs: int,
     model_name: str | None = None,
-) -> tuple[list[DocumentaryReference], list[str]]:
+) -> tuple[list[dict], list[str]]:
     traces: list[str] = []
     if not candidates:
         return [], traces
@@ -702,24 +997,26 @@ def _judge_documentary_candidates(
         "Eres el Juez Documental de Evidencia de un laboratorio forense de antigüedades. "
         "Lee el expediente y el contenido real de cada candidato. "
         "Devuelve DIRECTAMENTE un array JSON `[...]` sin texto adicional, uno por candidato:\n"
-        '[{"index":0,"verdict":"OBJECT_PROOF|HALLMARK_PROOF|REJECT",'
+        '[{"index":0,"evidence_tier":3,'
+        '"verdict":"OBJECT_PROOF|HALLMARK_PROOF|CONTEXT_REF|REJECT",'
         '"reference_type":"official_catalog|museum_archive|pattern_catalog|hallmark_registry",'
+        '"role_label":"FICHA DE MUSEO",'
         '"evidence_quote":"cita literal breve <=220 chars del contenido/snippet",'
-        '"reason":"motivo breve en español"}]\n'
-        "CRITERIOS:\n"
-        "- ACEPTA OBJECT_PROOF (reference_type=official_catalog): fichas específicas de producto, "
-        "modelo, serie, colección o historia del diseño en la web oficial del fabricante "
-        "(ej. iittala.com, cartier.com, rolex.com, alessi.com, leica-camera.com) AUNQUE la pieza "
-        "siga en producción y la página muestre precio o botón de compra, siempre que documente "
-        "el modelo/colección concreto del expediente.\n"
-        "- ACEPTA OBJECT_PROOF (museum_archive o pattern_catalog): fichas específicas en museos, "
-        "archivos de diseñadores o catálogos especializados de modelos/referencias.\n"
-        "- ACEPTA HALLMARK_PROOF (hallmark_registry o museum_archive): páginas que documenten el "
-        "punzón, contraste, sello, número de serie, patente o transición histórica de taller "
-        "específica de la pieza.\n"
-        "- REJECT: portadas generales o homepages comerciales sin ficha del modelo, tiendas de "
-        "terceros o revendedores de segunda mano, guías introductorias genéricas que no documenten "
-        "el fabricante/sello concreto, o páginas de otro modelo/serie distinto.\n"
+        '"reason":"en 1 frase clara en español: qué aporta la fuente y cuál es su alcance"}]\n'
+        "JERARQUÍA EPISTÉMICA (evidence_tier):\n"
+        "- Tier 3 (prueba primaria dedicada): ficha individual de objeto en museo, ficha exacta de "
+        "producto/SKU/referencia en web oficial del fabricante (aunque haya botón de compra), o ficha "
+        "dedicada al punzón/sello/calibre exacto. verdict=OBJECT_PROOF o HALLMARK_PROOF.\n"
+        "- Tier 2 (colección o serie oficial): página oficial de la serie/colección completa del "
+        "fabricante o archivo de serie del diseñador. verdict=OBJECT_PROOF.\n"
+        "- Tier 1 (contexto documental verificable): nota de exposición museística, monografía o "
+        "entrada enciclopédica multimodelo con mención verificable a la pieza/serie. "
+        "verdict=CONTEXT_REF; prohibido Tier 2 o 3.\n"
+        "- Tier 0 (REJECT): portadas/homepages, tiendas de terceros, subastas/marketplaces, "
+        "biografías generales sin modelo concreto, u otro modelo/serie distinto.\n"
+        "- role_label: MAYÚSCULAS breve y honesto en español (máx. 40 caracteres), p. ej. "
+        "FICHA DE MUSEO, FICHA OFICIAL DE PRODUCTO, CATÁLOGO OFICIAL DE COLECCIÓN, "
+        "REGISTRO DE PUNZÓN / MARCA, EXPOSICIÓN MUSEÍSTICA, REFERENCIA ENCICLOPÉDICA.\n"
         "- evidence_quote debe ser cita verificable del texto entregado; NUNCA inventada.\n\n"
         f"EXPEDIENTE:\n{_forensic_brief(forensic)}\n"
         + "\n".join(candidate_blocks)
@@ -751,98 +1048,86 @@ def _judge_documentary_candidates(
             continue
         if index < 0 or index >= len(candidates):
             continue
+        row = candidates[index]
         verdict = str(item.get("verdict") or "").strip().upper()
         reason = str(item.get("reason") or "").strip()
-        quote = str(item.get("evidence_quote") or "").strip()[:_QUOTE_MAX]
-        ref_type = str(item.get("reference_type") or "").strip()
-        if ref_type not in _REF_TYPES:
-            ref_type = "hallmark_registry" if verdict == "HALLMARK_PROOF" else "official_catalog"
-        row = candidates[index]
-        if verdict == "REJECT":
-            line = f"[DOC_REF] REJECT {row['url']}: {reason or 'sin motivo'}"
+        normalized = _normalize_judge_row(item, row)
+        if normalized is None:
+            if verdict == "REJECT" or _clamp_tier(item.get("evidence_tier"), default=0) <= 0:
+                line = f"[DOC_REF] REJECT {row['url']}: {reason or 'sin motivo'}"
+            else:
+                line = f"[DOC_REF] Sin evidence_quote o veredicto inválido → REJECT {row['url']}"
             traces.append(line)
             _doc_log(line)
             continue
-        if verdict not in {"OBJECT_PROOF", "HALLMARK_PROOF"}:
-            line = f"[DOC_REF] Veredicto desconocido ({verdict}) → REJECT {row['url']}"
-            traces.append(line)
-            _doc_log(line)
-            continue
-        if not quote:
-            line = f"[DOC_REF] Sin evidence_quote → REJECT {row['url']}"
-            traces.append(line)
-            _doc_log(line)
-            continue
-        scope = "object_proof" if verdict == "OBJECT_PROOF" else "hallmark_proof"
-        note = reason or (
-            "Prueba de objeto/catálogo verificada por el Juez Documental."
-            if scope == "object_proof"
-            else "Prueba de punzón/marca verificada por el Juez Documental."
+        approved.append(normalized)
+        line = (
+            f"[DOC_REF] {verdict} tier={normalized['evidence_tier']} "
+            f"{row['url']}: {normalized['evidence_quote']}"
         )
-        approved.append(
-            {
-                "url": row["url"],
-                "title": row["title"],
-                "source_name": row["source_name"],
-                "reference_type": ref_type,
-                "origin": row["origin"],
-                "verification_note": note,
-                "evidence_quote": quote,
-                "evidence_scope": scope,
-                "verified_by_judge": True,
-                "host": row["host"],
-                "rank": _SCOPE_RANK.get(scope, 9),
-                "key": row["key"],
-            }
-        )
-        line = f"[DOC_REF] {verdict} {row['url']}: {quote}"
         traces.append(line)
         _doc_log(line)
+    return approved, traces
 
-    ordered = sorted(approved, key=lambda item: (item["rank"], item["url"]))
-    picked: list[dict] = []
-    seen_keys: set[str] = set()
-    seen_hosts: set[str] = set()
-    for allow_repeat in (False, True):
-        for item in ordered:
-            if len(picked) >= max_refs:
-                break
-            if item["key"] in seen_keys:
-                continue
-            if item["host"] in seen_hosts and not allow_repeat:
-                continue
-            if picked and not allow_repeat:
-                scopes = {row["evidence_scope"] for row in picked}
-                if item["evidence_scope"] in scopes and any(
-                    other["evidence_scope"] not in scopes
-                    and other["key"] not in seen_keys
-                    for other in ordered
-                ):
-                    continue
-            picked.append(item)
-            seen_keys.add(item["key"])
-            seen_hosts.add(item["host"])
-        if len(picked) >= max_refs:
-            break
 
-    models: list[DocumentaryReference] = []
-    for row in picked[:max_refs]:
-        models.append(
-            DocumentaryReference.model_validate(
-                {
-                    "url": row["url"],
-                    "title": row["title"],
-                    "source_name": row["source_name"],
-                    "reference_type": row["reference_type"],
-                    "origin": row["origin"],
-                    "verification_note": row["verification_note"],
-                    "evidence_quote": row["evidence_quote"],
-                    "evidence_scope": row["evidence_scope"],
-                    "verified_by_judge": True,
-                }
-            )
+def _plan_rescue_query(
+    forensic: dict,
+    *,
+    prior_queries: list[str],
+    rejected_summary: list[str],
+    client: Any | None,
+    case_id: str | None,
+    user_email: str | None,
+    model_name: str | None,
+) -> str | None:
+    resolved = _resolve_client(client)
+    if resolved is None:
+        return None
+    prior_block = "\n".join(f"- {q}" for q in prior_queries if q) or "(ninguna)"
+    reject_block = "\n".join(f"- {line}" for line in rejected_summary[:6] if line) or "(sin detalle)"
+    prompt = (
+        "Las consultas documentales previas no hallaron ficha dedicada (Tier 3) ni colección "
+        "oficial (Tier 2); a menudo por serie descatalogada o idioma incorrecto.\n"
+        f"CONSULTAS PREVIAS:\n{prior_block}\n"
+        f"MOTIVOS DE RECHAZO / FRACASO:\n{reject_block}\n"
+        f"EXPEDIENTE:\n{_forensic_brief(forensic)}\n"
+        "Formula UNA sola consulta quirúrgica en el idioma original de la manufactura o país "
+        "del diseñador (o combinando diseñador/fábrica + tipología nativa + archivo/museo/"
+        "catálogo histórico), sin palabras de precio ni subasta y sin repetir consultas previas.\n"
+        'Devuelve SOLO JSON {"rescue_query":"..."}'
+    )
+    payload = _gemini_json(
+        resolved,
+        prompt=prompt,
+        temperature=0.15,
+        operation_type="documentary_rescue_plan",
+        case_id=case_id,
+        user_email=user_email,
+        model_name=model_name,
+    )
+    if not isinstance(payload, dict):
+        return None
+    query = str(payload.get("rescue_query") or "").strip()
+    return query or None
+
+
+def _best_tier2_parent(approved: list[dict]) -> dict | None:
+    parents = [
+        row
+        for row in approved
+        if _clamp_tier(row.get("evidence_tier")) == 2
+        and str(row.get("reference_type") or "") in {"official_catalog", "pattern_catalog"}
+    ]
+    if not parents:
+        return None
+    parents.sort(
+        key=lambda item: (
+            -_clamp_tier(item.get("evidence_tier")),
+            _TYPE_PRIORITY.get(str(item.get("reference_type") or ""), 9),
+            item.get("url") or "",
         )
-    return models, traces
+    )
+    return parents[0]
 
 
 def resolve_documentary_references(
@@ -880,16 +1165,138 @@ def resolve_documentary_references(
 
     live = _enrich_with_excerpts(candidates)
     audited = len(live)
-    refs, judge_traces = _judge_documentary_candidates(
+    seen_keys: set[str] = {row["key"] for row in live}
+
+    approved_r1, judge_traces = _judge_documentary_candidates(
         forensic,
         live,
         client=client,
         case_id=case_id,
         user_email=user_email,
-        max_refs=max_refs,
         model_name=model_name,
     )
     traces.extend(judge_traces)
+
+    tier3_r1 = sum(1 for row in approved_r1 if _clamp_tier(row.get("evidence_tier")) == 3)
+    approved_all = list(approved_r1)
+    rejected_lines = [line for line in judge_traces if "REJECT" in line]
+
+    if tier3_r1 < max_refs:
+        parent = _best_tier2_parent(approved_r1)
+        if parent is not None:
+            parent_live = next((row for row in live if row["key"] == parent["key"]), None)
+            drill_parent = dict(parent)
+            if parent_live is not None:
+                drill_parent["raw_html"] = parent_live.get("raw_html") or ""
+                drill_parent["level"] = parent_live.get("level", drill_parent.get("level", 1))
+                drill_parent["origin"] = parent_live.get("origin", drill_parent.get("origin"))
+            child_candidates = _extract_internal_drilldown_candidates(
+                drill_parent,
+                forensic,
+                object_query=object_query,
+                seen_keys=seen_keys,
+            )
+            if not child_candidates:
+                drill_terms = " ".join(_drill_piece_terms(forensic, object_query)[:5])
+                site_query = f"site:{drill_parent['host']} {drill_terms} {_OPEN_EXCLUSIONS}".strip()
+                serper_rows = _serper_documentary_search(
+                    site_query,
+                    case_id=case_id,
+                    user_email=user_email,
+                )
+                serper_calls += 1
+                for hit in serper_rows[:6]:
+                    shell = _candidate_shell(
+                        url=str(hit.get("link") or ""),
+                        title=str(hit.get("title") or ""),
+                        snippet=str(hit.get("snippet") or ""),
+                        source_name=drill_parent.get("source_name") or drill_parent["host"],
+                        origin="serper_doc",
+                        level=int(drill_parent.get("level") or 1) + 1,
+                    )
+                    if shell is None or shell["key"] in seen_keys:
+                        continue
+                    if _host(shell["url"]) != drill_parent["host"]:
+                        continue
+                    shell["parent_key"] = drill_parent["key"]
+                    child_candidates.append(shell)
+                    if len(child_candidates) >= 3:
+                        break
+            _doc_log(
+                f"[DOC_REF] Drill-down sobre {drill_parent['url']}: {len(child_candidates)} candidato(s) hijo(s)"
+            )
+            if child_candidates:
+                for row in child_candidates:
+                    seen_keys.add(row["key"])
+                child_live = _enrich_with_excerpts(child_candidates)
+                audited += len(child_live)
+                approved_drill, drill_traces = _judge_documentary_candidates(
+                    forensic,
+                    child_live,
+                    client=client,
+                    case_id=case_id,
+                    user_email=user_email,
+                    model_name=model_name,
+                )
+                traces.extend(drill_traces)
+                rejected_lines.extend(line for line in drill_traces if "REJECT" in line)
+                approved_all.extend(approved_drill)
+
+    best_tier = max((_clamp_tier(row.get("evidence_tier")) for row in approved_all), default=0)
+    if best_tier < 2:
+        prior = [q for q in (object_query, hallmark_query) if q]
+        rescue_query = _plan_rescue_query(
+            forensic,
+            prior_queries=prior,
+            rejected_summary=rejected_lines,
+            client=client,
+            case_id=case_id,
+            user_email=user_email,
+            model_name=model_name,
+        )
+        if rescue_query:
+            rescue_search = f"{rescue_query} {_OPEN_EXCLUSIONS}".strip()
+            rescue_hits = _serper_documentary_search(
+                rescue_search,
+                case_id=case_id,
+                user_email=user_email,
+            )
+            serper_calls += 1
+            rescue_candidates: list[dict] = []
+            for hit in rescue_hits:
+                shell = _candidate_shell(
+                    url=str(hit.get("link") or ""),
+                    title=str(hit.get("title") or ""),
+                    snippet=str(hit.get("snippet") or ""),
+                    source_name=str(hit.get("source") or _host(str(hit.get("link") or ""))),
+                    origin="serper_doc",
+                    level=1,
+                )
+                if shell is None or shell["key"] in seen_keys:
+                    continue
+                rescue_candidates.append(shell)
+                seen_keys.add(shell["key"])
+                if len(rescue_candidates) >= 4:
+                    break
+            _doc_log(
+                f"[DOC_REF] Ronda de rescate: {rescue_query} -> {len(rescue_candidates)} candidato(s) nuevo(s)"
+            )
+            if rescue_candidates:
+                rescue_live = _enrich_with_excerpts(rescue_candidates)
+                audited += len(rescue_live)
+                approved_rescue, rescue_traces = _judge_documentary_candidates(
+                    forensic,
+                    rescue_live,
+                    client=client,
+                    case_id=case_id,
+                    user_email=user_email,
+                    model_name=model_name,
+                )
+                traces.extend(rescue_traces)
+                approved_all.extend(approved_rescue)
+
+    picked = _rank_and_select_approved(approved_all, max_refs)
+    refs = _documentary_models_from_rows(picked)
 
     if refs:
         scopes = ", ".join(sorted({ref.evidence_scope for ref in refs}))
@@ -911,14 +1318,20 @@ def resolve_documentary_references(
 
 
 def _has_current_documentary_pass(dump: dict) -> bool:
-    """Solo omite re-ejecución si ya hay al menos una prueba verificada por el Juez."""
+    """Omite re-ejecución si hay prueba verificada con jerarquía v3 (tier >= 1)."""
     existing = dump.get("documentary_references") or []
     if not isinstance(existing, list):
         return False
     for item in existing:
-        if isinstance(item, DocumentaryReference) and item.verified_by_judge:
-            return True
-        if isinstance(item, dict) and bool(item.get("verified_by_judge")):
+        if isinstance(item, DocumentaryReference):
+            if item.verified_by_judge and _clamp_tier(item.evidence_tier) >= 1:
+                return True
+            continue
+        if not isinstance(item, dict):
+            continue
+        if not bool(item.get("verified_by_judge")):
+            continue
+        if _clamp_tier(item.get("evidence_tier")) >= 1:
             return True
     return False
 

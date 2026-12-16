@@ -496,7 +496,7 @@ class ObjetoSingular(BaseModel):
 
 _DOC_REFERENCE_TYPES = {"official_catalog", "museum_archive", "pattern_catalog", "hallmark_registry"}
 _DOC_REFERENCE_ORIGINS = {"lens", "serper_doc"}
-_DOC_EVIDENCE_SCOPES = {"object_proof", "hallmark_proof", "unverified_legacy"}
+_DOC_EVIDENCE_SCOPES = {"object_proof", "hallmark_proof", "context_reference", "unverified_legacy"}
 
 
 class DocumentaryReference(BaseModel):
@@ -516,12 +516,37 @@ class DocumentaryReference(BaseModel):
         default="",
         description="Cita literal breve extraída del contenido real de la página que acredita el objeto o el punzón.",
     )
-    evidence_scope: Literal["object_proof", "hallmark_proof", "unverified_legacy"] = Field(
+    evidence_scope: Literal["object_proof", "hallmark_proof", "context_reference", "unverified_legacy"] = Field(
         default="unverified_legacy"
     )
     verified_by_judge: bool = Field(default=False)
+    evidence_tier: int = Field(
+        default=0,
+        ge=0,
+        le=3,
+        description=(
+            "Nivel de evidencia: 3=ficha dedicada objeto/museo/punzón, "
+            "2=colección/serie oficial, 1=contexto/exposición/enciclopedia, 0=legacy/sin nivel."
+        ),
+    )
+    role_label: str = Field(
+        default="",
+        description=(
+            "Etiqueta editorial breve y honesta del papel de la fuente "
+            "(ej. 'FICHA DE MUSEO', 'FICHA OFICIAL DE PRODUCTO', 'CATÁLOGO OFICIAL DE COLECCIÓN', "
+            "'EXPOSICIÓN MUSEÍSTICA', 'REFERENCIA ENCICLOPÉDICA')."
+        ),
+    )
 
-    @field_validator("url", "title", "source_name", "verification_note", "evidence_quote", mode="before")
+    @field_validator(
+        "url",
+        "title",
+        "source_name",
+        "verification_note",
+        "evidence_quote",
+        "role_label",
+        mode="before",
+    )
     @classmethod
     def strip_documentary_text(cls, value: object) -> str:
         return str(value or "").strip()
@@ -646,6 +671,12 @@ class ForensicReport(BaseModel):
             row["source_name"] = str(row.get("source_name") or "").strip()
             row["verification_note"] = str(row.get("verification_note") or "").strip()
             row["evidence_quote"] = str(row.get("evidence_quote") or "").strip()
+            row["role_label"] = str(row.get("role_label") or "").strip()
+            try:
+                tier = int(row.get("evidence_tier"))
+            except (TypeError, ValueError):
+                tier = 0
+            row["evidence_tier"] = max(0, min(3, tier))
             if row.get("reference_type") not in _DOC_REFERENCE_TYPES:
                 row["reference_type"] = "official_catalog"
             if row.get("origin") not in _DOC_REFERENCE_ORIGINS:

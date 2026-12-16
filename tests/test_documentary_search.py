@@ -10,10 +10,15 @@ from agents.documentary_search import (
     DEFAULT_DOCUMENTARY_MODEL,
     _OPEN_EXCLUSIONS,
     _collect_candidates,
+    _documentary_models_from_rows,
+    _extract_internal_drilldown_candidates,
     _fetch_documentary_excerpt,
+    _has_current_documentary_pass,
     _is_blocked_documentary_url,
     _judge_documentary_candidates,
+    _rank_and_select_approved,
     _resolve_model_name,
+    _sanitize_documentary_url,
     _unwrap_judge_payload,
     backfill_documentary_references,
     resolve_documentary_references,
@@ -102,9 +107,10 @@ def test_resolve_passes_explicit_model_name_to_generate_content():
     fake_client = MagicMock()
     fake_response = MagicMock()
     fake_response.text = (
-        '[{"index":0,"verdict":"OBJECT_PROOF","reference_type":"official_catalog",'
+        '[{"index":0,"evidence_tier":3,"verdict":"OBJECT_PROOF","reference_type":"official_catalog",'
+        '"role_label":"FICHA OFICIAL DE PRODUCTO",'
         '"evidence_quote":"Ultima Thule tumbler designed by Tapio Wirkkala for Iittala.",'
-        '"reason":"Ficha oficial"}]'
+        '"reason":"Ficha oficial del modelo concreto"}]'
     )
     fake_response.usage_metadata = MagicMock(prompt_token_count=10, candidates_token_count=5)
     fake_client.models.generate_content.return_value = fake_response
@@ -255,6 +261,132 @@ def test_unwrap_judge_payload_accepts_list_and_wrapping_dict():
     assert _unwrap_judge_payload(nested) == nested["results"]
 
 
+def test_sanitize_documentary_url_strips_tracking_not_functional_params():
+    dirty = (
+        "https://www.iittala.com/en/products/foo?"
+        "utm_source=google&srsltid=abc&gclid=1&variant=red"
+    )
+    clean = _sanitize_documentary_url(dirty)
+    assert "srsltid" not in clean
+    assert "utm_source" not in clean
+    assert "gclid" not in clean
+    assert "variant=red" in clean
+
+
+def test_rank_by_tier_excludes_context_when_two_strong_proofs_exist():
+    approved = [
+        {
+            "url": "https://www.emmamuseum.fi/en/exhibitions/ultima-thule",
+            "key": "k1",
+            "host": "emmamuseum.fi",
+            "evidence_tier": 1,
+            "reference_type": "museum_archive",
+            "evidence_scope": "context_reference",
+            "role_label": "EXPOSICIÓN MUSEÍSTICA",
+            "title": "Expo",
+            "source_name": "emmamuseum.fi",
+            "origin": "serper_doc",
+            "verification_note": "contexto",
+            "evidence_quote": "cita expo",
+        },
+        {
+            "url": "https://www.britishmuseum.org/collection/object/123",
+            "key": "k2",
+            "host": "britishmuseum.org",
+            "evidence_tier": 3,
+            "reference_type": "museum_archive",
+            "evidence_scope": "object_proof",
+            "role_label": "FICHA DE MUSEO",
+            "title": "BM object",
+            "source_name": "britishmuseum.org",
+            "origin": "serper_doc",
+            "verification_note": "ficha",
+            "evidence_quote": "cita bm",
+        },
+        {
+            "url": "https://www.iittala.com/en/collections/ultima-thule",
+            "key": "k3",
+            "host": "iittala.com",
+            "evidence_tier": 2,
+            "reference_type": "official_catalog",
+            "evidence_scope": "object_proof",
+            "role_label": "CATÁLOGO OFICIAL DE COLECCIÓN",
+            "title": "Colección",
+            "source_name": "iittala.com",
+            "origin": "serper_doc",
+            "verification_note": "colección",
+            "evidence_quote": "cita colección",
+        },
+    ]
+    picked = _rank_and_select_approved(approved, 2)
+    assert len(picked) == 2
+    hosts = {row["host"] for row in picked}
+    assert "emmamuseum.fi" not in hosts
+    assert hosts == {"britishmuseum.org", "iittala.com"}
+
+
+def test_rank_keeps_at_most_one_tier1_when_only_context_exists():
+    approved = [
+        {
+            "url": "https://a.example.org/context-1",
+            "key": "k1",
+            "host": "a.example.org",
+            "evidence_tier": 1,
+            "reference_type": "museum_archive",
+            "evidence_scope": "context_reference",
+            "role_label": "REFERENCIA ENCICLOPÉDICA",
+            "title": "A",
+            "source_name": "a",
+            "origin": "serper_doc",
+            "verification_note": "n1",
+            "evidence_quote": "q1",
+        },
+        {
+            "url": "https://b.example.org/context-2",
+            "key": "k2",
+            "host": "b.example.org",
+            "evidence_tier": 1,
+            "reference_type": "museum_archive",
+            "evidence_scope": "context_reference",
+            "role_label": "EXPOSICIÓN MUSEÍSTICA",
+            "title": "B",
+            "source_name": "b",
+            "origin": "serper_doc",
+            "verification_note": "n2",
+            "evidence_quote": "q2",
+        },
+    ]
+    picked = _rank_and_select_approved(approved, 2)
+    assert len(picked) == 1
+    assert picked[0]["evidence_scope"] == "context_reference"
+    assert picked[0]["evidence_tier"] == 1
+
+
+def test_has_current_documentary_pass_requires_tier_at_least_one():
+    legacy = _base_forensic(
+        documentary_references=[
+            {
+                "url": "https://www.iittala.com/en/products/foo",
+                "verified_by_judge": True,
+                "evidence_tier": 0,
+                "evidence_quote": "legacy",
+            }
+        ]
+    )
+    assert _has_current_documentary_pass(legacy) is False
+    modern = _base_forensic(
+        documentary_references=[
+            {
+                "url": "https://www.iittala.com/en/products/foo",
+                "verified_by_judge": True,
+                "evidence_tier": 2,
+                "evidence_quote": "quote",
+            }
+        ]
+    )
+    assert _has_current_documentary_pass(modern) is True
+
+
 def test_judge_accepts_wrapping_dict_verdicts():
     forensic = _base_forensic()
     candidates = [
@@ -278,8 +410,10 @@ def test_judge_accepts_wrapping_dict_verdicts():
                 "verdicts": [
                     {
                         "index": 0,
+                        "evidence_tier": 3,
                         "verdict": "OBJECT_PROOF",
                         "reference_type": "official_catalog",
+                        "role_label": "FICHA OFICIAL DE PRODUCTO",
                         "evidence_quote": "Ultima Thule tumbler designed by Tapio Wirkkala for Iittala.",
                         "reason": "Ficha oficial del modelo",
                     }
@@ -291,17 +425,18 @@ def test_judge_accepts_wrapping_dict_verdicts():
             return_value=MagicMock(),
         ),
     ):
-        refs, traces = _judge_documentary_candidates(
+        approved, traces = _judge_documentary_candidates(
             forensic,
             candidates,
             client=MagicMock(),
             case_id="EXP",
             user_email=None,
-            max_refs=2,
         )
+        refs = _documentary_models_from_rows(_rank_and_select_approved(approved, 2))
     assert len(refs) == 1
     assert refs[0].verified_by_judge is True
     assert refs[0].evidence_scope == "object_proof"
+    assert refs[0].evidence_tier == 3
     assert any("OBJECT_PROOF" in line for line in traces)
 
 
@@ -388,15 +523,19 @@ def test_resolve_approves_hallmark_and_object_proof_with_quote():
     judge_payload = [
         {
             "index": 0,
+            "evidence_tier": 3,
             "verdict": "HALLMARK_PROOF",
             "reference_type": "hallmark_registry",
+            "role_label": "REGISTRO DE PUNZÓN / MARCA",
             "evidence_quote": "The Tressemanes & Vogt / Raynaud factory mark appears after 1919",
             "reason": "Documenta el punzón concreto",
         },
         {
             "index": 1,
+            "evidence_tier": 3,
             "verdict": "OBJECT_PROOF",
             "reference_type": "museum_archive",
+            "role_label": "FICHA DE MUSEO",
             "evidence_quote": "Raynaud Limoges plate, pattern catalogue reference RV-12.",
             "reason": "Ficha de museo del modelo",
         },
@@ -519,6 +658,7 @@ def test_backfill_retries_negative_summary_and_skips_verified():
                 "url": "https://www.iittala.com/en/products/ultima-thule-tumbler",
                 "title": "Ultima Thule",
                 "verified_by_judge": True,
+                "evidence_tier": 3,
                 "evidence_quote": "quote",
                 "evidence_scope": "object_proof",
             }
@@ -570,3 +710,240 @@ def test_handoff_includes_only_verified_documentary_references():
     assert refs[0]["evidence_quote"] == "Tressemanes & Vogt / Raynaud after 1919"
     assert refs[0]["evidence_scope"] == "hallmark_proof"
     assert refs[0]["url"].startswith("https://www.porcelainmarksandmore.com/")
+
+
+def test_drilldown_html_replaces_parent_when_child_is_tier3():
+    forensic = _base_forensic(suggested_title="Ultima Thule Tumbler", category_name="Vidrio")
+    parent = {
+        "url": "https://www.iittala.com/en/collections/ultima-thule",
+        "title": "Ultima Thule collection",
+        "snippet": "",
+        "source_name": "iittala.com",
+        "origin": "serper_doc",
+        "level": 1,
+        "host": "iittala.com",
+        "key": "https://iittala.com/en/collections/ultima-thule",
+        "fetch_status": "ok",
+        "excerpt": "Ultima Thule glass collection by Tapio Wirkkala.",
+        "raw_html": (
+            '<a href="/en/products/ultima-thule-tumbler-95cl">Ultima Thule tumbler 95cl</a>'
+        ),
+        "evidence_tier": 2,
+        "reference_type": "official_catalog",
+        "evidence_scope": "object_proof",
+        "verification_note": "colección",
+        "evidence_quote": "colección",
+        "role_label": "CATÁLOGO OFICIAL DE COLECCIÓN",
+    }
+    children = _extract_internal_drilldown_candidates(
+        parent,
+        forensic,
+        object_query='Iittala "Ultima Thule" tumbler',
+        seen_keys={parent["key"]},
+    )
+    assert len(children) == 1
+    assert "ultima-thule-tumbler" in children[0]["url"]
+    child_live = [
+        {
+            **children[0],
+            "fetch_status": "ok",
+            "excerpt": "Ultima Thule tumbler 95cl designed by Tapio Wirkkala.",
+            "raw_html": "",
+        }
+    ]
+    round1 = [parent]
+    judge_side_effect = [
+        (round1, []),
+        (
+            [
+                {
+                    **child_live[0],
+                    "evidence_tier": 3,
+                    "reference_type": "official_catalog",
+                    "evidence_scope": "object_proof",
+                    "verification_note": "ficha exacta",
+                    "evidence_quote": "Ultima Thule tumbler 95cl designed by Tapio Wirkkala.",
+                    "role_label": "FICHA OFICIAL DE PRODUCTO",
+                    "parent_key": parent["key"],
+                }
+            ],
+            [],
+        ),
+    ]
+
+    def _fake_judge(_forensic, candidates, **_kwargs):
+        return judge_side_effect.pop(0)
+
+    with (
+        patch(
+            "agents.documentary_search._plan_documentary_queries",
+            return_value=("Ultima Thule", "Tapio archive", []),
+        ),
+        patch(
+            "agents.documentary_search._collect_candidates",
+            return_value=([parent], [], 1),
+        ),
+        patch(
+            "agents.documentary_search._enrich_with_excerpts",
+            side_effect=lambda rows: rows,
+        ),
+        patch(
+            "agents.documentary_search._judge_documentary_candidates",
+            side_effect=_fake_judge,
+        ),
+        patch(
+            "agents.documentary_search._plan_rescue_query",
+            side_effect=AssertionError("rescue no debe dispararse"),
+        ),
+    ):
+        refs, _traces, _summary = resolve_documentary_references(forensic, client=MagicMock())
+    assert len(refs) == 1
+    assert refs[0].evidence_tier == 3
+    assert "products" in refs[0].url
+
+
+def test_no_drilldown_or_rescue_when_round1_has_two_tier3():
+    forensic = _base_forensic()
+    live = [
+        {
+            "url": f"https://museum.example.org/object/{index}",
+            "title": f"Obj {index}",
+            "snippet": "sn",
+            "source_name": "museum.example.org",
+            "origin": "serper_doc",
+            "level": 1,
+            "host": "museum.example.org",
+            "key": f"https://museum.example.org/object/{index}",
+            "fetch_status": "ok",
+            "excerpt": f"Museum object proof {index}",
+        }
+        for index in (1, 2)
+    ]
+    approved = [
+        {
+            "url": row["url"],
+            "title": row["title"],
+            "source_name": row["source_name"],
+            "origin": row["origin"],
+            "host": row["host"],
+            "key": row["key"],
+            "reference_type": "museum_archive",
+            "evidence_scope": "object_proof",
+            "verification_note": "ficha",
+            "evidence_quote": row["excerpt"],
+            "evidence_tier": 3,
+            "role_label": "FICHA DE MUSEO",
+        }
+        for row in live
+    ]
+    with (
+        patch(
+            "agents.documentary_search._collect_candidates",
+            return_value=(live, [], 2),
+        ),
+        patch(
+            "agents.documentary_search._enrich_with_excerpts",
+            return_value=live,
+        ),
+        patch(
+            "agents.documentary_search._judge_documentary_candidates",
+            return_value=(approved, []),
+        ),
+        patch(
+            "agents.documentary_search._extract_internal_drilldown_candidates",
+            side_effect=AssertionError("drill-down no debe dispararse"),
+        ),
+        patch(
+            "agents.documentary_search._plan_rescue_query",
+            side_effect=AssertionError("rescue no debe dispararse"),
+        ),
+    ):
+        refs, _traces, summary = resolve_documentary_references(forensic, client=MagicMock())
+    assert len(refs) == 2
+    assert all(ref.evidence_tier == 3 for ref in refs)
+    assert "positiva" in summary.casefold()
+
+
+def test_rescue_round_when_no_tier2_or_tier3():
+    forensic = _base_forensic()
+    tier1_only = [
+        {
+            "url": "https://www.emmamuseum.fi/en/exhibitions/glass",
+            "title": "Exhibition",
+            "snippet": "snippet",
+            "source_name": "emmamuseum.fi",
+            "origin": "serper_doc",
+            "level": 1,
+            "host": "emmamuseum.fi",
+            "key": "https://emmamuseum.fi/en/exhibitions/glass",
+            "fetch_status": "ok",
+            "excerpt": "Exhibition mentions Ultima Thule by Tapio Wirkkala.",
+        }
+    ]
+    rescue_shell = {
+        "url": "https://www.iittala.com/fi/tuotteet/ultima-thule-lasi",
+        "title": "Ultima Thule",
+        "snippet": "suomalainen lasi",
+        "source_name": "iittala.com",
+        "origin": "serper_doc",
+        "level": 1,
+        "host": "iittala.com",
+        "key": "https://iittala.com/fi/tuotteet/ultima-thule-lasi",
+        "fetch_status": "ok",
+        "excerpt": "Ultima Thule lasi Tapio Wirkkala.",
+        "raw_html": "",
+    }
+    with (
+        patch(
+            "agents.documentary_search._collect_candidates",
+            return_value=(tier1_only, [], 2),
+        ),
+        patch(
+            "agents.documentary_search._enrich_with_excerpts",
+            side_effect=lambda rows: rows,
+        ),
+        patch(
+            "agents.documentary_search._judge_documentary_candidates",
+            side_effect=[
+                (
+                    [
+                        {
+                            **tier1_only[0],
+                            "reference_type": "museum_archive",
+                            "evidence_scope": "context_reference",
+                            "verification_note": "expo",
+                            "evidence_quote": "Exhibition mentions Ultima Thule",
+                            "evidence_tier": 1,
+                            "role_label": "EXPOSICIÓN MUSEÍSTICA",
+                        }
+                    ],
+                    ["[DOC_REF] REJECT other"],
+                ),
+                (
+                    [
+                        {
+                            **rescue_shell,
+                            "reference_type": "official_catalog",
+                            "evidence_scope": "object_proof",
+                            "verification_note": "ficha fi",
+                            "evidence_quote": "Ultima Thule lasi Tapio Wirkkala.",
+                            "evidence_tier": 3,
+                            "role_label": "FICHA OFICIAL DE PRODUCTO",
+                        }
+                    ],
+                    [],
+                ),
+            ],
+        ),
+        patch(
+            "agents.documentary_search._plan_rescue_query",
+            return_value='Iittala "Ultima Thule" tuote arkisto',
+        ),
+        patch(
+            "agents.documentary_search._serper_documentary_search",
+            return_value=[{"link": rescue_shell["url"], "title": rescue_shell["title"], "snippet": "fi"}],
+        ),
+    ):
+        refs, traces, _summary = resolve_documentary_references(forensic, client=MagicMock())
+    assert any(ref.evidence_tier == 3 for ref in refs)
+    assert refs

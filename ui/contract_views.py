@@ -278,6 +278,7 @@ def _render_forensic_block(forensic_report: dict) -> None:
     _SCOPE_LABELS = {
         "object_proof": "PRUEBA DE OBJETO / CATÁLOGO",
         "hallmark_proof": "PRUEBA DE PUNZÓN / MARCA",
+        "context_reference": "CONTEXTO DOCUMENTAL",
     }
     doc_refs = [
         ref
@@ -305,22 +306,42 @@ def _render_forensic_block(forensic_report: dict) -> None:
             if not url:
                 continue
             scope = _text(ref.get("evidence_scope"))
-            label = _SCOPE_LABELS.get(scope) or _DOC_LABELS.get(
+            role_label = _text(ref.get("role_label"))
+            label = role_label or _SCOPE_LABELS.get(scope) or _DOC_LABELS.get(
                 _text(ref.get("reference_type")), "CATÁLOGO OFICIAL"
             )
+            try:
+                evidence_tier = int(ref.get("evidence_tier"))
+            except (TypeError, ValueError):
+                evidence_tier = 0
             source_name = _text(ref.get("source_name"))
             title = _text(ref.get("title")) or source_name or "Referencia documental"
             quote = _text(ref.get("evidence_quote"))
             note = _text(ref.get("verification_note"))
+            header_extra = ""
+            border = "rgba(20,20,19,0.18)"
+            context_note = ""
+            if evidence_tier == 2 and "COLECCI" not in label.upper():
+                header_extra = " · COLECCIÓN OFICIAL"
+            elif evidence_tier == 1:
+                if not role_label:
+                    label = "CONTEXTO DOCUMENTAL"
+                border = "rgba(20,20,19,0.10)"
+                context_note = (
+                    "<span class='micro-coord block text-[#8A857C]'>CONTEXTO DE APOYO</span>"
+                )
             with ui.column().classes("w-full gap-1 px-4 py-3").style(
-                "border:1px solid rgba(20,20,19,0.15);background:#F8F6F2"
+                f"border:1px solid {border};background:#F8F6F2"
             ):
                 ui.html(
                     "<span class='micro-coord block'>"
                     f"{html.escape(label)}"
+                    f"{html.escape(header_extra)}"
                     f"{(' · ' + html.escape(source_name)) if source_name else ''}"
                     "</span>"
                 )
+                if context_note:
+                    ui.html(context_note)
                 ui.html(
                     "<div class='editorial-serif text-base text-[#141413] leading-snug'>"
                     f"{html.escape(title)}</div>"
