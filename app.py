@@ -137,6 +137,14 @@ from utils.nicegui_lifecycle import (
     safe_ui_notify,
     safe_ui_set_text,
 )
+from utils.case_session_state import (
+    clear_case_dictamen_override,
+    get_case_dictamen_override,
+    is_case_processing,
+    resolve_target_case_metadata,
+    set_case_dictamen_override,
+    set_case_processing,
+)
 from utils.markdown_format import renumber_markdown_headers
 from utils.parsers import (
     _choice_options,
@@ -1419,7 +1427,8 @@ def index_page():
 
     state = {
         "current_view": "main",
-        "last_dictamen": "",
+        "dictamen_overrides": {},
+        "processing_case_ids": set(),
         "active_case_id": "",
         "selected_case_id": None,
         "uploaded_paths": [],
@@ -1445,6 +1454,12 @@ def index_page():
     def navigate(view_name: str, case_id: str = None):
         state["current_view"] = view_name
         if case_id is not None:
+            prev_id = state.get("selected_case_id")
+            new_id = str(case_id or "").strip()
+            prev_norm = str(prev_id or "").strip()
+            if new_id and new_id != prev_norm:
+                if new_id not in _DRAFT_CASES and not is_case_processing(state, new_id):
+                    clear_case_dictamen_override(state, new_id)
             state["selected_case_id"] = case_id
             state["detail_tab"] = "sintesis"
         refresh_ui()
@@ -1754,7 +1769,7 @@ def index_page():
                                     list(state["uploaded_paths"]),
                                 )
 
-                                state["last_dictamen"] = dictamen_text
+                                set_case_dictamen_override(state, case_id, dictamen_text)
                                 state["active_case_id"] = case_id
                                 state["selected_case_id"] = case_id
                                 _safe_close_loading_dialog()
@@ -1932,17 +1947,20 @@ def index_page():
     # ------------------------------------------
     def build_detail_view():
         target_id = state.get("selected_case_id")
-        case_metadata = get_case_view_model(target_id) if target_id else {}
+        case_metadata = resolve_target_case_metadata(
+            target_id,
+            view_model_loader=get_case_view_model,
+            cloud_items_loader=cloud_case_items,
+            cloud_metadata_loader=cloud_case_metadata,
+        )
         if not case_metadata:
-            all_cases = cloud_case_items()
-            case_item = next((c for c in all_cases if c.get("case_id") == target_id), None)
-            if not case_item and all_cases:
-                case_item = all_cases[-1]
-            if not case_item:
+            target_label = str(target_id or "").strip()
+            if target_label:
+                ui.label(f"No se encontró el expediente solicitado ({target_label}).")
+            else:
                 ui.label("No se ha seleccionado ningún expediente válido.")
-                editorial_button("VOLVER AL PANEL", on_click=lambda: navigate("main"))
-                return
-            case_metadata = cloud_case_metadata(case_item.get("case_id")) or case_item
+            editorial_button("VOLVER AL PANEL", on_click=lambda: navigate("main"))
+            return
 
         case_id = case_metadata.get("case_id")
         ficha = relationalize_metadata(case_metadata)
@@ -1954,8 +1972,8 @@ def index_page():
         dictamen_text = renumber_markdown_headers(
             case_metadata.get("dictamen_text") or "No se ha encontrado el contenido del dictamen."
         )
-        latest_dictamen = state.get("last_dictamen")
-        if latest_dictamen and state.get("selected_case_id") == case_id:
+        latest_dictamen = get_case_dictamen_override(state, case_id)
+        if latest_dictamen:
             dictamen_text = renumber_markdown_headers(str(latest_dictamen))
             case_metadata = {**case_metadata, "dictamen_text": dictamen_text}
 
@@ -1990,8 +2008,8 @@ def index_page():
         def _auditor_expediente_loader() -> dict:
             live = get_case_view_model(case_id) or _DRAFT_CASES.get(case_id) or case_metadata or {}
             text = dictamen_text
-            latest = state.get("last_dictamen")
-            if latest and state.get("selected_case_id") == case_id:
+            latest = get_case_dictamen_override(state, case_id)
+            if latest:
                 text = renumber_markdown_headers(str(latest))
             return {**live, "dictamen_text": text}
 
@@ -2008,7 +2026,7 @@ def index_page():
             ficha.get("question_answers"),
         )
         awaiting_rfi = bool(rfi_snapshot.get("is_paused"))
-        rfi_processing = bool(state.get("detail_rfi_processing"))
+        rfi_processing = is_case_processing(state, case_id)
 
         archive_label, archive_variant = _case_archive_state(case_id, case_metadata)
         needs_archive = _case_needs_archive(case_id, case_metadata)
@@ -2038,8 +2056,8 @@ def index_page():
 
                     async def save_expediente_to_archive():
                         payload = dict(get_case_view_model(case_id) or case_metadata)
-                        latest = state.get("last_dictamen")
-                        if latest and state.get("selected_case_id") == case_id:
+                        latest = get_case_dictamen_override(state, case_id)
+                        if latest:
                             payload["dictamen_text"] = latest
                         payload["status"] = "active"
                         payload.setdefault("object_description", payload.get("object_description") or real_title)
@@ -2049,6 +2067,7 @@ def index_page():
                             payload,
                             payload.get("dictamen_text") or dictamen_text,
                         )
+                        clear_case_dictamen_override(state, case_id)
                         ui.notify("Expediente guardado en la galería", type="positive")
                         refresh_ui()
 
@@ -2248,7 +2267,7 @@ def index_page():
                     render_physical_metrology_block(discipline_ctx)
 
                     async def _expert_evidence_recalc(text_note: str, uploaded_files):
-                        state["detail_rfi_processing"] = True
+                        set_case_processing(state, case_id, True)
                         refresh_ui()
                         updated = ""
                         try:
@@ -2260,14 +2279,14 @@ def index_page():
                                 uploaded_files,
                             )
                             if updated and not str(updated).startswith("[ERR"):
-                                state["last_dictamen"] = updated
+                                set_case_dictamen_override(state, case_id, updated)
                                 safe_ui_notify(
                                     "Prueba anexada y tasación recalculada con escenario confirmado",
                                     type="positive",
                                 )
                             return updated
                         finally:
-                            state["detail_rfi_processing"] = False
+                            set_case_processing(state, case_id, False)
                             refresh_ui()
 
                     render_expert_evidence_proactive_panel(
@@ -2303,7 +2322,7 @@ def index_page():
                         async def _respond_rfi_and_recalculate(answers_by_prompt, mesa_files_by_prompt):
                             from utils.expedient_workflow import apply_expedient_state_transition
 
-                            state["detail_rfi_processing"] = True
+                            set_case_processing(state, case_id, True)
                             refresh_ui()
                             updated = ""
                             try:
@@ -2333,14 +2352,14 @@ def index_page():
                                 )
                                 if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
                                     return updated
-                                state["last_dictamen"] = updated
+                                set_case_dictamen_override(state, case_id, updated)
                                 safe_ui_notify(
                                     "Respuestas enviadas y tasación recalculada",
                                     type="positive",
                                 )
                                 return updated
                             finally:
-                                state["detail_rfi_processing"] = False
+                                set_case_processing(state, case_id, False)
                                 refresh_ui()
 
                         render_reactive_expert_requests_panel(
@@ -2364,7 +2383,7 @@ def index_page():
                                     "🧠 Analizando nueva evidencia y recalculando expediente...",
                                 )
                                 safe_button_disabled(hist_recalc_btn, disabled=True)
-                                state["detail_rfi_processing"] = True
+                                set_case_processing(state, case_id, True)
                                 refresh_ui()
                                 try:
                                     historia_answers = {
@@ -2384,7 +2403,7 @@ def index_page():
                                     if str(updated).startswith("[ERR") or str(updated).startswith("Error"):
                                         safe_ui_notify(str(updated), type="negative")
                                         return
-                                    state["last_dictamen"] = updated
+                                    set_case_dictamen_override(state, case_id, updated)
                                     safe_ui_notify(
                                         "Historial actualizado y peritaje recalculado",
                                         type="positive",
@@ -2392,7 +2411,7 @@ def index_page():
                                 finally:
                                     dismiss_ongoing_notify(carga_ui)
                                     safe_button_disabled(hist_recalc_btn, disabled=False)
-                                    state["detail_rfi_processing"] = False
+                                    set_case_processing(state, case_id, False)
                                     refresh_ui()
 
                             hist_recalc_btn.on("click", _submit_historia_only)
@@ -2460,7 +2479,7 @@ def index_page():
                         case_metadata,
                         cad_payload,
                     )
-                    state["last_dictamen"] = updated_md
+                    set_case_dictamen_override(state, case_id, updated_md)
                     ui.notify("Tasación recalculada con las cotas CAD y el conteo real de piedras", type="positive")
                     refresh_ui()
 
@@ -2493,7 +2512,7 @@ def index_page():
                             "🧠 Analizando nueva evidencia y recalculando expediente...",
                         )
                         safe_button_disabled(mkt_recalc_btn, disabled=True)
-                        state["detail_rfi_processing"] = True
+                        set_case_processing(state, case_id, True)
                         mkt_status.text = "⏳ ACTUALIZANDO TASACIÓN Y BUYER SEARCH EN SEGUNDO PLANO..."
                         safe_ui_classes(mkt_status, remove="hidden")
                         refresh_ui()
@@ -2576,7 +2595,7 @@ def index_page():
                                         updated,
                                         evidence_paths,
                                     )
-                                state["last_dictamen"] = updated
+                                set_case_dictamen_override(state, case_id, updated)
                                 safe_ui_notify(
                                     "¡Tasación y estrategia de mercado actualizadas!",
                                     type="positive",
@@ -2586,7 +2605,7 @@ def index_page():
                         finally:
                             dismiss_ongoing_notify(carga_ui)
                             safe_button_disabled(mkt_recalc_btn, disabled=False)
-                            state["detail_rfi_processing"] = False
+                            set_case_processing(state, case_id, False)
                             safe_ui_classes(mkt_status, add="hidden")
                             refresh_ui()
 
