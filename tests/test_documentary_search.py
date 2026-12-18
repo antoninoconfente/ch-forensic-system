@@ -13,8 +13,10 @@ from agents.documentary_search import (
     _documentary_models_from_rows,
     _extract_internal_drilldown_candidates,
     _fetch_documentary_excerpt,
+    _documentary_serper_query,
     _forensic_brief,
     _has_current_documentary_pass,
+    _is_technical_identifier_query,
     _pick_diverse,
     _is_blocked_documentary_url,
     _judge_documentary_candidates,
@@ -215,6 +217,43 @@ def test_forensic_brief_includes_serial_decoding():
     assert "serial_decoding:" in brief
     assert "2354561" in brief
     assert "3810750" in brief
+
+
+def test_is_technical_identifier_query_detects_patent_codes():
+    assert _is_technical_identifier_query("US2354561 lighter patent") is True
+    assert _is_technical_identifier_query("CH3810750 patent") is True
+    assert _is_technical_identifier_query("Dunhill 3810750 patent filing") is True
+    assert _is_technical_identifier_query("Iittala Ultima Thule glass archive") is False
+
+
+def test_documentary_serper_query_omits_site_exclusions_for_patents():
+    patent_q = _documentary_serper_query("US2354561 lighter patent")
+    general_q = _documentary_serper_query("Iittala Ultima Thule glass archive")
+    assert _OPEN_EXCLUSIONS not in patent_q
+    assert _OPEN_EXCLUSIONS in general_q
+
+
+def test_collect_candidates_patent_track_without_open_exclusions():
+    captured: list[str] = []
+
+    def _fake_serper(query, **_kwargs):
+        captured.append(query)
+        return []
+
+    with patch(
+        "agents.documentary_search._serper_documentary_search",
+        side_effect=_fake_serper,
+    ):
+        _collect_candidates(
+            {},
+            lens_visual_matches=[],
+            object_query="US2354561 lighter patent",
+            hallmark_query="US2354561 lighter patent",
+            case_id=None,
+            user_email=None,
+        )
+    assert captured
+    assert all(_OPEN_EXCLUSIONS not in q for q in captured)
 
 
 def test_collect_candidates_max_one_per_host_and_organic_serper_order():

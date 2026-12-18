@@ -248,6 +248,38 @@ def _forensic_dict(forensic: ForensicReport | dict) -> dict:
     return dict(forensic or {})
 
 
+_TECH_PATENT_COUNTRY_RE = re.compile(
+    r"\b(?:US|CH|GB|DE|FR|EP|WO)\s?-?\d{5,9}[A-Z]?\b",
+    re.IGNORECASE,
+)
+_TECH_PATENT_KEYWORD_RE = re.compile(
+    r"\b(?:patent|patente|brevet|calibre|caliber)\b",
+    re.IGNORECASE,
+)
+_TECH_DIGITS_RE = re.compile(r"\b\d{5,9}\b")
+
+
+def _is_technical_identifier_query(query: str) -> bool:
+    """True si la consulta es búsqueda de patente/código técnico (sin -site: Serper)."""
+    text = str(query or "").strip()
+    if not text:
+        return False
+    if _TECH_PATENT_COUNTRY_RE.search(text):
+        return True
+    if _TECH_PATENT_KEYWORD_RE.search(text) and _TECH_DIGITS_RE.search(text):
+        return True
+    return False
+
+
+def _documentary_serper_query(query: str) -> str:
+    clean = str(query or "").strip()
+    if not clean:
+        return clean
+    if _is_technical_identifier_query(clean):
+        return clean
+    return f"{clean} {_OPEN_EXCLUSIONS}".strip()
+
+
 def _clean_query_text(text: str) -> str:
     words: list[str] = []
     for word in re.findall(r"[A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9'\"._:-]{1,}", str(text or "")):
@@ -392,9 +424,11 @@ def _plan_documentary_queries(
             '(ej. "Iittala" "Ultima Thule" "Tapio Wirkkala" glass design archive OR catalogue).\n'
             "- hallmark_query: si serial_decoding, key_attributes o authenticity_signals contienen "
             "identificadores técnicos literales (número de patente p. ej. US PAT 2354561 o PAT 3810750, "
-            "número de calibre, código de modelo/referencia o contraste exacto), formula una consulta "
-            "quirúrgica centrada en ese código literal + manufactura orientada a registros de patente, "
-            'fichas técnicas o archivos (p. ej. "Dunhill" "2354561" OR "3810750" patent lighter); '
+            "número de calibre, código de modelo/referencia o contraste exacto), formula UNA consulta "
+            "corta de 2 a 4 tokens con UN solo código limpio por consulta (PROHIBIDO operador OR en patentes; "
+            "no mezcles varias patentes en la misma consulta). Normaliza prefijos de país (US PAT No 2354561 "
+            "→ US2354561; patente suiza PAT 3810750 → CH3810750 o 3810750) y orienta a registros de patente "
+            "(p. ej. US2354561 lighter patent o CH3810750 patent). "
             "PROHIBIDO añadir términos divulgativos o de compraventa (dating guide, price guide, "
             "identification guide, vintage, value, worth). Si hay punzón, sello, serie o transición "
             "de taller sin patente/código explícito, documenta exactamente esa marca/sello; si NO hay "
@@ -653,7 +687,7 @@ def _collect_candidates(
         tracks.append(("B", hallmark_query))
 
     for track_idx, (label, query) in enumerate(tracks[:2]):
-        open_query = f"{query} {_OPEN_EXCLUSIONS}".strip()
+        open_query = _documentary_serper_query(query)
         organic = _serper_documentary_search(
             open_query, case_id=case_id, user_email=user_email
         )
@@ -1141,7 +1175,10 @@ def _plan_rescue_query(
         f"EXPEDIENTE:\n{_forensic_brief(forensic)}\n"
         "Si el expediente (serial_decoding/key_attributes) tiene patentes, referencias o códigos que "
         "no se buscaron de forma literal y limpia en las consultas previas, prioriza UNA consulta "
-        "directa sobre ese código literal + manufactura orientada a patente, ficha técnica o archivo "
+        "corta con UN solo identificador (sin operador OR): código normalizado + patent/patente "
+        "(2–4 tokens, p. ej. US2354561 patent). Si una consulta previa con nombre de marca dio 0 resultados, "
+        "repite solo el código de patente sin forzar el nombre comercial (US2354561 patent o CH3810750 patent), "
+        "porque muchas patentes históricas figuran a nombre del inventor o taller fabricante. "
         "(PROHIBIDO dating guide, price guide, identification guide, vintage, value, worth). "
         "En caso contrario, formula UNA sola consulta quirúrgica en el idioma original de la "
         "manufactura o país del diseñador (o combinando diseñador/fábrica + tipología nativa + "
@@ -1308,7 +1345,7 @@ def resolve_documentary_references(
             model_name=model_name,
         )
         if rescue_query:
-            rescue_search = f"{rescue_query} {_OPEN_EXCLUSIONS}".strip()
+            rescue_search = _documentary_serper_query(rescue_query)
             rescue_hits = _serper_documentary_search(
                 rescue_search,
                 case_id=case_id,

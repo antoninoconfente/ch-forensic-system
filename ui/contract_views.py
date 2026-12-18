@@ -46,7 +46,7 @@ _VISUAL_VERDICT_LABELS = {
     "EXACT_VISUAL": "Visual exacto",
     "SIMILAR_VISUAL": "Visual similar",
     "VISUAL_MISMATCH": "Descartado visualmente",
-    "UNVERIFIED": "",
+    "UNVERIFIED": "Sin verificación visual",
 }
 _LOT_FORMAT_LABELS = {
     "single_item": "Pieza suelta",
@@ -406,98 +406,132 @@ def _coverage_notice(market_report: dict) -> None:
     )
 
 
+def _split_comparables_by_visual_verdict(items: list[dict]) -> tuple[list[dict], list[dict]]:
+    active_items = [
+        row for row in items if _text(row.get("visual_verdict")) != "VISUAL_MISMATCH"
+    ]
+    discarded_items = [
+        row for row in items if _text(row.get("visual_verdict")) == "VISUAL_MISMATCH"
+    ]
+    return active_items, discarded_items
+
+
+def _render_comparable_card(row: dict, *, visual_mismatch: bool = False) -> None:
+    source = _text(row.get("source")) or "Fuente no indicada"
+    name = _text(row.get("title")) or "Comparable"
+    price = _text(row.get("price_estimate"))
+    relevance = _text(row.get("similarity_or_relevance"))
+    notes = _text(row.get("notes"))
+    matches = _text(row.get("what_matches"))
+    differs = _text(row.get("what_differs"))
+    meta_bits = [source]
+    for label in (
+        _MATCH_TIER_LABELS.get(_text(row.get("match_tier")), ""),
+        _PRICE_TYPE_LABELS.get(_text(row.get("price_type")), ""),
+        _LOT_FORMAT_LABELS.get(_text(row.get("lot_format")), ""),
+        _VISUAL_VERDICT_LABELS.get(_text(row.get("visual_verdict")), ""),
+    ):
+        if label:
+            meta_bits.append(label)
+    lot_url = _safe_http_url(_text(row.get("url")))
+    thumb_url = _safe_http_url(_text(row.get("thumbnail_url")))
+    visual_note = _text(row.get("visual_audit_note"))
+    price_html = (
+        f"<span class='text-sm font-semibold text-[#141413] whitespace-nowrap'>{html.escape(price)}</span>"
+        if price
+        else ""
+    )
+    if matches or differs:
+        lines = []
+        if matches:
+            lines.append(f"<strong>Coincide:</strong> {html.escape(matches)}")
+        if differs:
+            lines.append(f"<strong>Difiere:</strong> {html.escape(differs)}")
+        if notes and notes.casefold() not in {matches.casefold(), differs.casefold()}:
+            lines.append(html.escape(notes))
+        body_html = "".join(
+            f"<p class='m-0 mt-1.5 text-sm text-[#141413]/85 leading-relaxed'>{line}</p>"
+            for line in lines
+        )
+    else:
+        if relevance and relevance.casefold() == price.casefold():
+            relevance = ""
+        if notes and notes.casefold() in {price.casefold(), relevance.casefold()}:
+            notes = ""
+        narrative = " ".join(part for part in (relevance, notes) if part)
+        body_html = (
+            f"<p class='m-0 mt-1.5 text-sm text-[#141413]/85 leading-relaxed'>{html.escape(narrative)}</p>"
+            if narrative
+            else ""
+        )
+    if visual_note and visual_note.casefold() not in differs.casefold():
+        body_html += (
+            "<p class='m-0 mt-1.5 text-sm text-[#141413]/85 leading-relaxed'>"
+            f"<strong>Auditoría visual:</strong> {html.escape(visual_note)}</p>"
+        )
+    card_classes = "w-full gap-1 border-b border-[#B8B2A4] py-4"
+    if visual_mismatch:
+        card_classes += " opacity-65"
+    thumb_html = ""
+    if thumb_url:
+        thumb_html = (
+            f"<img src='{html.escape(thumb_url, quote=True)}' alt='' loading='lazy' "
+            "class='w-[72px] h-[72px] shrink-0 object-cover border border-[#B8B2A4] bg-[#EAE4D7]' />"
+        )
+    with ui.column().classes(card_classes):
+        with ui.row().classes("w-full items-start gap-4"):
+            if thumb_html:
+                ui.html(thumb_html)
+            with ui.column().classes("min-w-0 flex-1 gap-1"):
+                with ui.row().classes("w-full justify-between items-baseline gap-4 flex-wrap"):
+                    with ui.column().classes("gap-0"):
+                        ui.html(
+                            f"<span class='micro-coord block'>{html.escape(' · '.join(meta_bits))}</span>"
+                        )
+                        ui.html(
+                            "<div class='editorial-serif text-xl text-[#141413] leading-snug'>"
+                            f"{html.escape(name)}</div>"
+                        )
+                        if lot_url:
+                            ui.link("Ver lote ↗", lot_url, new_tab=True).classes(
+                                "text-sm text-[#141413] underline decoration-[#141413]/40"
+                            )
+                    if price_html:
+                        ui.html(price_html)
+                if body_html:
+                    ui.html(body_html)
+
+
 def _render_comparables(title: str, rows: list, *, is_internal: bool = False) -> None:
     items = [row for row in rows if isinstance(row, dict)]
     if is_internal:
         items = [row for row in items if not _precedent_is_contaminated(row)]
     if not items:
         return
+    if is_internal:
+        _heading(title)
+        for row in items:
+            _render_comparable_card(row, visual_mismatch=False)
+        return
+
+    active_items, discarded_items = _split_comparables_by_visual_verdict(items)
+    if not active_items and not discarded_items:
+        return
     _heading(title)
-    for row in items:
-        source = _text(row.get("source")) or "Fuente no indicada"
-        name = _text(row.get("title")) or "Comparable"
-        price = _text(row.get("price_estimate"))
-        relevance = _text(row.get("similarity_or_relevance"))
-        notes = _text(row.get("notes"))
-        matches = _text(row.get("what_matches"))
-        differs = _text(row.get("what_differs"))
-        meta_bits = [source]
-        for label in (
-            _MATCH_TIER_LABELS.get(_text(row.get("match_tier")), ""),
-            _PRICE_TYPE_LABELS.get(_text(row.get("price_type")), ""),
-            _LOT_FORMAT_LABELS.get(_text(row.get("lot_format")), ""),
-            _VISUAL_VERDICT_LABELS.get(_text(row.get("visual_verdict")), ""),
-        ):
-            if label:
-                meta_bits.append(label)
-        lot_url = _safe_http_url(_text(row.get("url")))
-        thumb_url = _safe_http_url(_text(row.get("thumbnail_url")))
-        visual_note = _text(row.get("visual_audit_note"))
-        visual_mismatch = _text(row.get("visual_verdict")) == "VISUAL_MISMATCH"
-        price_html = (
-            f"<span class='text-sm font-semibold text-[#141413] whitespace-nowrap'>{html.escape(price)}</span>"
-            if price
-            else ""
+    for row in active_items:
+        _render_comparable_card(row, visual_mismatch=False)
+    if not active_items and discarded_items:
+        ui.html(
+            "<p class='text-sm text-[#141413]/75 m-0 mt-2'>"
+            "Todos los lotes recuperados fueron descartados por divergencia visual en la auditoría."
+            "</p>"
         )
-        if matches or differs:
-            lines = []
-            if matches:
-                lines.append(f"<strong>Coincide:</strong> {html.escape(matches)}")
-            if differs:
-                lines.append(f"<strong>Difiere:</strong> {html.escape(differs)}")
-            if notes and notes.casefold() not in {matches.casefold(), differs.casefold()}:
-                lines.append(html.escape(notes))
-            body_html = "".join(
-                f"<p class='m-0 mt-1.5 text-sm text-[#141413]/85 leading-relaxed'>{line}</p>"
-                for line in lines
-            )
-        else:
-            if relevance and relevance.casefold() == price.casefold():
-                relevance = ""
-            if notes and notes.casefold() in {price.casefold(), relevance.casefold()}:
-                notes = ""
-            narrative = " ".join(part for part in (relevance, notes) if part)
-            body_html = (
-                f"<p class='m-0 mt-1.5 text-sm text-[#141413]/85 leading-relaxed'>{html.escape(narrative)}</p>"
-                if narrative
-                else ""
-            )
-        if visual_note and visual_note.casefold() not in differs.casefold():
-            body_html += (
-                "<p class='m-0 mt-1.5 text-sm text-[#141413]/85 leading-relaxed'>"
-                f"<strong>Auditoría visual:</strong> {html.escape(visual_note)}</p>"
-            )
-        card_classes = "w-full gap-1 border-b border-[#B8B2A4] py-4"
-        if visual_mismatch:
-            card_classes += " opacity-65"
-        thumb_html = ""
-        if thumb_url:
-            thumb_html = (
-                f"<img src='{html.escape(thumb_url, quote=True)}' alt='' loading='lazy' "
-                "class='w-[72px] h-[72px] shrink-0 object-cover border border-[#B8B2A4] bg-[#EAE4D7]' />"
-            )
-        with ui.column().classes(card_classes):
-            with ui.row().classes("w-full items-start gap-4"):
-                if thumb_html:
-                    ui.html(thumb_html)
-                with ui.column().classes("min-w-0 flex-1 gap-1"):
-                    with ui.row().classes("w-full justify-between items-baseline gap-4 flex-wrap"):
-                        with ui.column().classes("gap-0"):
-                            ui.html(
-                                f"<span class='micro-coord block'>{html.escape(' · '.join(meta_bits))}</span>"
-                            )
-                            ui.html(
-                                "<div class='editorial-serif text-xl text-[#141413] leading-snug'>"
-                                f"{html.escape(name)}</div>"
-                            )
-                            if lot_url:
-                                ui.link("Ver lote ↗", lot_url, new_tab=True).classes(
-                                    "text-sm text-[#141413] underline decoration-[#141413]/40"
-                                )
-                        if price_html:
-                            ui.html(price_html)
-                    if body_html:
-                        ui.html(body_html)
+    if discarded_items:
+        with ui.expansion(
+            f"Ver {len(discarded_items)} lote(s) descartados por auditoría visual"
+        ).classes("w-full border border-[#B8B2A4]/60 bg-[#F8F6F2] mt-2"):
+            for row in discarded_items:
+                _render_comparable_card(row, visual_mismatch=True)
 
 
 def _render_market_sections(market_report: dict, *, compact: bool) -> None:

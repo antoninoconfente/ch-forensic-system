@@ -685,7 +685,8 @@ class MarketIntelligenceAgent:
             "(b) Mantener una prima solo si el paquete forense aporta evidencia física concreta "
             "(punzón, serial, metal noble o gema identificada). Déjala explícita en pricing_rationale "
             "y asume que la confianza quedará limitada por el techo determinista. "
-            "No inventes URLs: copia url solo si ya estaba en el JSON."
+            "No inventes URLs: copia url solo si ya estaba en el JSON. "
+            "No añadas ni sustituyas elementos en external_comparables que no estuvieran ya en reporte_actual."
         )
         prompt = json.dumps(
             {
@@ -840,25 +841,35 @@ class MarketIntelligenceAgent:
         revised: MarketValuationReport,
         judged: list[MarketComparable],
     ) -> MarketValuationReport:
-        prior_by_key: dict[str, MarketComparable] = {}
+        judged_list = list(judged or [])
+        if not judged_list:
+            return revised
+
+        prior_by_url: dict[str, MarketComparable] = {}
         prior_by_title: dict[str, MarketComparable] = {}
-        for comp in judged or []:
-            key = _normalize_url_key(comp.url) or (comp.title or "").strip().casefold()
+        for comp in judged_list:
+            url_key = _normalize_url_key(comp.url)
             title_key = (comp.title or "").strip().casefold()
-            if key:
-                prior_by_key[key] = comp
+            if url_key:
+                prior_by_url[url_key] = comp
             if title_key:
                 prior_by_title[title_key] = comp
-        restored = []
-        for comp in revised.external_comparables or []:
-            key = _normalize_url_key(comp.url) or (comp.title or "").strip().casefold()
+
+        def _judged_match(comp: MarketComparable) -> MarketComparable | None:
+            url_key = _normalize_url_key(comp.url)
             title_key = (comp.title or "").strip().casefold()
-            prior = prior_by_key.get(key) if key else None
-            if prior is None and title_key:
-                prior = prior_by_title.get(title_key)
-            dead_link = "enlace original inaccesible o expirado" in (prior.what_differs or "").casefold() if prior else False
-            if prior is None or (not dead_link and not (prior.visual_verdict or prior.thumbnail_url)):
-                restored.append(comp)
+            if url_key and url_key in prior_by_url:
+                return prior_by_url[url_key]
+            if title_key and title_key in prior_by_title:
+                return prior_by_title[title_key]
+            return None
+
+        restored: list[MarketComparable] = []
+        dropped = 0
+        for comp in revised.external_comparables or []:
+            prior = _judged_match(comp)
+            if prior is None:
+                dropped += 1
                 continue
             update = {
                 "thumbnail_url": prior.thumbnail_url,
@@ -877,7 +888,15 @@ class MarketIntelligenceAgent:
                 update["match_tier"] = "INSUFFICIENT_DATA"
                 update["what_differs"] = prior.what_differs
             restored.append(comp.model_copy(update=update))
-        return revised.model_copy(update={"external_comparables": restored})
+
+        trail = list(revised.global_audit_trail or [])
+        if dropped:
+            drop_line = (
+                "[SELF_AUDIT] Descartado comparable no auditado visualmente tras auto-revisión."
+            )
+            if drop_line not in trail:
+                trail.append(drop_line)
+        return revised.model_copy(update={"external_comparables": restored, "global_audit_trail": trail})
 
     def _remember_observed_url(self, url: str, *, overwrite: bool = False) -> None:
         canonical = str(url or "").strip().rstrip(".,);")
