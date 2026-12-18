@@ -247,9 +247,121 @@ def test_recalculate_preserves_prior_market_when_new_report_not_computable():
     assert preserved.get("estimated_value_low") == 80
     trail = result.get("global_audit_trail") or []
     assert any("[VALUATION_GUARD]" in str(line) for line in trail)
+    orch.legacy_agent.update_appraisal.assert_not_called()
     assert market_valuation_is_computed(
         {"estimated_value_low": result.get("market_valuation_low"), "estimated_value_high": result.get("market_valuation_high")}
     ) or market_valuation_is_computed(preserved)
+
+
+def test_recalculate_preserves_prior_when_recalc_has_band_but_zero_visual_support():
+    prior = {
+        "estimated_value_low": 130,
+        "estimated_value_high": 220,
+        "confidence_score": 60,
+        "currency": "EUR",
+        "external_comparables": [
+            {
+                "url": "https://auction.example.com/lot-valid",
+                "title": "Lote consolidado",
+                "price_estimate": "180 EUR",
+                "visual_verdict": "EXACT_VISUAL",
+                "price_type": "sold_auction",
+            },
+        ],
+        "global_audit_trail": [],
+    }
+    meta = _forensic_metadata(with_open_rfi=False)
+    meta["market_valuation_report"] = dict(prior)
+    meta["market_value_range"] = "130 € – 220 €"
+    dictamen = "## Dictamen\nBanda previa.\n\n---\n**Mercado Secundario Minorista** | 130 € – 220 €\n"
+    mismatches = [
+        {
+            "url": f"https://auction.example.com/bad-{index}",
+            "title": f"Lote descartado {index}",
+            "price_estimate": f"{40 + index * 10} EUR",
+            "visual_verdict": "VISUAL_MISMATCH",
+            "price_type": "sold_auction",
+        }
+        for index in range(3)
+    ]
+    degraded = MarketValuationReport(
+        estimated_value_low=40,
+        estimated_value_high=75,
+        confidence_score=35,
+        external_comparables=mismatches,
+    )
+    orch = ExpertCouncilOrchestrator(legacy_agent=MagicMock())
+    orch.legacy_agent.update_appraisal.return_value = dictamen
+    orch.legacy_agent.drain_api_metrics.return_value = []
+    with (
+        patch(
+            "agents.documentary_search.backfill_documentary_references",
+            return_value=None,
+        ),
+        patch.object(orch.market_agent, "analyze", return_value=degraded),
+        patch(
+            "agents.orchestrator._resolve_recalc_evidence_images",
+            return_value=[],
+        ),
+    ):
+        result = orch.recalculate_market_and_buyers(
+            case_id="EXP-GUARD-VISUAL",
+            metadata=meta,
+            object_description="Pieza test",
+            context_notes="Notas",
+            dictamen_text=dictamen,
+            case_folder="/tmp",
+            legacy_agent=orch.legacy_agent,
+        )
+    assert result.get("valuation_preserved_from_prior") is True
+    preserved = result.get("market_valuation_report") or {}
+    assert preserved.get("estimated_value_low") == 130
+    assert preserved.get("estimated_value_high") == 220
+    trail = result.get("global_audit_trail") or []
+    assert any("[VALUATION_GUARD]" in str(line) for line in trail)
+    orch.legacy_agent.update_appraisal.assert_not_called()
+    assert result.get("dictamen_text") == dictamen
+
+
+def test_visual_rescue_prompt_requires_brand_anchor_and_negative_exclusions():
+    agent = MarketIntelligenceAgent()
+    report = MarketValuationReport(
+        estimated_value_low=50,
+        estimated_value_high=90,
+        external_comparables=[
+            MarketComparable(
+                url="https://auction.example.com/rollagas",
+                title="Dunhill Rollagas",
+                price_estimate="60 EUR",
+                visual_verdict="VISUAL_MISMATCH",
+                what_differs="Modelo Rollagas descartado",
+            ),
+        ],
+    )
+    captured: dict[str, str] = {}
+
+    def _capture_generate(system: str, prompt: str, **kwargs):
+        captured["system"] = system
+        raise ValueError("stop-after-capture")
+
+    handoff = {"suggested_title": "Dunhill Unique", "maker": "Dunhill"}
+    with patch.object(agent, "_generate_json", side_effect=_capture_generate):
+        try:
+            agent._run_visual_mismatch_rescue(
+                report,
+                handoff,
+                search_tool=MagicMock(),
+                case_id="EXP-RESCUE-PROMPT",
+                user_email=None,
+                lens_visual_matches=None,
+                evidence_image_paths=None,
+            )
+        except ValueError as exc:
+            assert str(exc) == "stop-after-capture"
+    system = captured.get("system") or ""
+    assert "Anclaje estricto de marca" in system
+    assert "-Rollagas" in system
+    assert "operadores negativos" in system.casefold()
 
 
 def test_recalculate_allows_new_report_when_no_prior_computable():

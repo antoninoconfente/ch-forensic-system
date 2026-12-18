@@ -11,11 +11,13 @@ from agents.forensic_appraiser import UniversalForensicAgent
 from agents.handoff import build_forensic_to_market_handoff
 from agents.logistics_arbitrage import LogisticsArbitrageAgent
 from agents.market_analyst import MarketIntelligenceAgent
+from agents.market_pricing import parse_price_to_eur
 from auth.supabase_auth import get_current_user_email
 from agents.schemas import (
     SERIAL_DECODING_FIELD_KEYS,
     ForensicReport,
     LogisticsArbitrageReport,
+    MarketComparable,
     MarketValuationReport,
     ResolvedRequest,
     coerce_llm_valuation_amount,
@@ -327,6 +329,30 @@ def merge_market_audit_trail(
     prior_entries = _audit_trail_from_prior(prior)
     new_entries = [str(x).strip() for x in (report.global_audit_trail or []) if str(x).strip()]
     return report.model_copy(update={"global_audit_trail": prior_entries + new_entries})
+
+
+def _market_visual_support_metrics(market_dump: dict | None) -> tuple[int, int]:
+    """Comparables con precio parseable y sin VISUAL_MISMATCH; más confidence_score del informe."""
+    if not isinstance(market_dump, dict):
+        return 0, 0
+    valid_count = 0
+    for raw in market_dump.get("external_comparables") or []:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            comp = MarketComparable.model_validate(raw)
+        except ValidationError:
+            continue
+        verdict = str(comp.visual_verdict or "").strip().upper()
+        if verdict == "VISUAL_MISMATCH":
+            continue
+        if parse_price_to_eur(str(comp.price_estimate or "")) is not None:
+            valid_count += 1
+    try:
+        confidence_score = int(market_dump.get("confidence_score") or 0)
+    except (TypeError, ValueError):
+        confidence_score = 0
+    return valid_count, confidence_score
 
 
 def merge_logistics_audit_trail(
@@ -1734,7 +1760,12 @@ class ExpertCouncilOrchestrator:
             new_dump_probe = market_report.model_dump()
             prior_valid = isinstance(prior_market, dict) and market_valuation_is_computed(prior_market)
             new_valid = market_valuation_is_computed(new_dump_probe)
-            if prior_valid and not new_valid:
+            prior_valid_count, prior_conf = _market_visual_support_metrics(prior_market)
+            new_valid_count, new_conf = _market_visual_support_metrics(new_dump_probe)
+            visual_evidence_degraded = new_valid_count == 0 and (
+                prior_valid_count > 0 or prior_conf > new_conf
+            )
+            if prior_valid and (not new_valid or visual_evidence_degraded):
                 valuation_preserved_from_prior = True
                 guard_line = (
                     "[VALUATION_GUARD] Recálculo sin comparables visuales válidos: se preserva la "
@@ -1762,11 +1793,16 @@ class ExpertCouncilOrchestrator:
         if web_context:
             notes_for_legacy = f"{notes_for_legacy}\n\n[CONTEXTO WEB DE MERCADO]\n{web_context}"
 
-        try:
-            updated_dictamen = agent.update_appraisal(case_folder, object_description, notes_for_legacy)
-        except Exception as exc:
-            _record_ai_failure(ai_connection_errors, "Recálculo dictamen legacy", exc)
-            updated_dictamen = f"[ERR] {exc}"
+        if valuation_preserved_from_prior:
+            updated_dictamen = dictamen_text
+        else:
+            try:
+                updated_dictamen = agent.update_appraisal(
+                    case_folder, object_description, notes_for_legacy
+                )
+            except Exception as exc:
+                _record_ai_failure(ai_connection_errors, "Recálculo dictamen legacy", exc)
+                updated_dictamen = f"[ERR] {exc}"
         if (
             market_report is not None
             and updated_dictamen

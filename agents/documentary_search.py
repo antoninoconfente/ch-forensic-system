@@ -271,6 +271,65 @@ def _is_technical_identifier_query(query: str) -> bool:
     return False
 
 
+_COUNTRY_PATENT_VERBOSE_RE = re.compile(
+    r"\b(US|CH|GB|DE|FR|EP|WO)\s*(?:PAT\.?|PATENT)?\s*(?:No\.?|Nº|#)?\s*(\d{5,9}[A-Z]?)\b",
+    re.IGNORECASE,
+)
+_COUNTRY_PATENT_TIGHT_RE = re.compile(
+    r"\b(US|CH|GB|DE|FR|EP|WO)(\d{5,9}[A-Z]?)\b",
+    re.IGNORECASE,
+)
+_PATENT_BARE_NUMBER_RE = re.compile(
+    r"\bPAT\.?\s*(?:No\.?|Nº|#)?\s*(\d{5,9})\b",
+    re.IGNORECASE,
+)
+
+
+def _technical_identifier_source_text(forensic: dict) -> str:
+    chunks: list[str] = []
+    for key in ("serial_decoding", "key_attributes"):
+        block = forensic.get(key)
+        if not isinstance(block, dict):
+            continue
+        for value in block.values():
+            if isinstance(value, str) and value.strip():
+                chunks.append(value.strip())
+            elif isinstance(value, list):
+                chunks.extend(str(item).strip() for item in value if str(item or "").strip())
+            elif value is not None and not isinstance(value, (dict, list)):
+                chunks.append(str(value).strip())
+    return " ".join(chunks)
+
+
+def _extract_technical_identifiers(forensic: dict) -> list[str]:
+    """Patentes/códigos técnicos deduplicados (prefijo país primero, luego numéricos puros)."""
+    text = _technical_identifier_source_text(forensic)
+    if not text:
+        return []
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def _add(token: str) -> None:
+        key = token.strip()
+        if not key:
+            return
+        fold = key.casefold()
+        if fold in seen:
+            return
+        seen.add(fold)
+        ordered.append(key)
+
+    for match in _COUNTRY_PATENT_VERBOSE_RE.finditer(text):
+        _add(f"{match.group(1).upper()}{match.group(2)}")
+    for match in _COUNTRY_PATENT_TIGHT_RE.finditer(text):
+        _add(f"{match.group(1).upper()}{match.group(2)}")
+    for match in _PATENT_BARE_NUMBER_RE.finditer(text):
+        number = match.group(1)
+        if not any(number in item for item in ordered):
+            _add(number)
+    return ordered
+
+
 def _documentary_serper_query(query: str) -> str:
     clean = str(query or "").strip()
     if not clean:
@@ -372,18 +431,19 @@ def _gemini_json(
 
 
 def _fallback_query_plan(forensic: dict) -> tuple[str, str]:
-    signals = forensic.get("authenticity_signals") or []
-    signal_text = " ".join(str(item or "") for item in signals if not isinstance(item, dict))
     title = str(forensic.get("suggested_title") or "").strip()
-    category = str(forensic.get("category_name") or "").strip()
-    object_bits = _clean_query_text(f"{title} {category} catalogue archive design").split()
-    hallmark_bits = _clean_query_text(f"{signal_text} {title} designer archive museum").split()
-    object_query = " ".join(object_bits[:10])
-    hallmark_query = " ".join(hallmark_bits[:12])
+    title_bits = [token for token in _clean_query_text(title).split() if token][:4]
+    object_tokens = (title_bits + ["catalogue", "archive"])[:6]
+    object_query = " ".join(object_tokens).strip()
     if not object_query:
-        object_query = title or category
-    if not hallmark_query:
-        hallmark_query = f"{title} archive museum".strip()
+        object_query = _clean_query_text(title) or "catalogue archive"
+
+    technical_ids = _extract_technical_identifiers(forensic)
+    if technical_ids:
+        hallmark_query = f"{technical_ids[0]} patent"
+    else:
+        hallmark_bits = (title_bits + ["museum", "archive"])[:6]
+        hallmark_query = " ".join(hallmark_bits).strip() or f"{title_bits[0]} museum archive".strip()
     return object_query.strip(), hallmark_query.strip()
 
 
@@ -1344,6 +1404,18 @@ def resolve_documentary_references(
             user_email=user_email,
             model_name=model_name,
         )
+        if not rescue_query:
+            prior_blob = " ".join(prior).casefold()
+            for ident in _extract_technical_identifiers(forensic):
+                if ident.casefold() in prior_blob:
+                    continue
+                if any(ident.casefold() in str(q or "").casefold() for q in prior):
+                    continue
+                rescue_query = f"{ident} patent"
+                traces.append(
+                    f"[DOC_REF] Rescate determinista (plan Gemini omitido): {rescue_query!r}"
+                )
+                break
         if rescue_query:
             rescue_search = _documentary_serper_query(rescue_query)
             rescue_hits = _serper_documentary_search(

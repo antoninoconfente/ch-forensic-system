@@ -12,6 +12,8 @@ from agents.documentary_search import (
     _collect_candidates,
     _documentary_models_from_rows,
     _extract_internal_drilldown_candidates,
+    _extract_technical_identifiers,
+    _fallback_query_plan,
     _fetch_documentary_excerpt,
     _documentary_serper_query,
     _forensic_brief,
@@ -1228,3 +1230,142 @@ def test_rescue_round_when_no_tier2_or_tier3():
         refs, traces, _summary = resolve_documentary_references(forensic, client=MagicMock())
     assert any(ref.evidence_tier == 3 for ref in refs)
     assert refs
+
+
+def test_extract_technical_identifiers_from_patent_prose():
+    forensic = _base_forensic(
+        serial_decoding={
+            "swiss": "PAT. No 3810750",
+            "us": "US PAT No 2354561",
+        },
+    )
+    ordered = _extract_technical_identifiers(forensic)
+    assert "US2354561" in ordered
+    assert "3810750" in ordered
+    assert ordered.index("US2354561") < ordered.index("3810750")
+
+
+def test_fallback_query_plan_compact_and_patent_hallmark():
+    long_signal = " ".join(["Tressemanes Vogt Raynaud Limoges mark detail"] * 8)
+    forensic = _base_forensic(
+        suggested_title="Encendedor Dunhill Rollagas variant",
+        category_name="Encendedores de lujo coleccionables antiguos",
+        authenticity_signals=[long_signal],
+        serial_decoding={"us": "US PAT No 2354561"},
+    )
+    object_query, hallmark_query = _fallback_query_plan(forensic)
+    assert len(object_query.split()) <= 8
+    assert long_signal.split()[0] not in object_query
+    assert hallmark_query == "US2354561 patent"
+    assert _is_technical_identifier_query(hallmark_query)
+
+
+def test_rescue_deterministic_when_gemini_plan_returns_none():
+    forensic = _base_forensic(
+        serial_decoding={
+            "us": "US PAT No 2354561",
+            "ch": "PAT. No 3810750",
+        },
+    )
+    tier1_only = [
+        {
+            "url": "https://www.emmamuseum.fi/en/exhibitions/glass",
+            "title": "Exhibition",
+            "snippet": "snippet",
+            "source_name": "emmamuseum.fi",
+            "origin": "serper_doc",
+            "level": 1,
+            "host": "emmamuseum.fi",
+            "key": "https://emmamuseum.fi/en/exhibitions/glass",
+            "fetch_status": "ok",
+            "excerpt": "Context only.",
+        }
+    ]
+    rescue_shell = {
+        "url": "https://patents.example.com/3810750",
+        "title": "Patent 3810750",
+        "snippet": "archive",
+        "source_name": "patents.example.com",
+        "origin": "serper_doc",
+        "level": 1,
+        "host": "patents.example.com",
+        "key": "https://patents.example.com/3810750",
+        "fetch_status": "ok",
+        "excerpt": "Patent document 3810750.",
+        "raw_html": "",
+    }
+    serper_queries: list[str] = []
+
+    def _capture_rescue_serper(query: str, **kwargs):
+        serper_queries.append(query)
+        return [
+            {
+                "link": rescue_shell["url"],
+                "title": rescue_shell["title"],
+                "snippet": rescue_shell["snippet"],
+            }
+        ]
+
+    with (
+        patch(
+            "agents.documentary_search._plan_documentary_queries",
+            return_value=(
+                "Encendedor Dunhill catalogue archive",
+                "US2354561 patent",
+                [],
+            ),
+        ),
+        patch(
+            "agents.documentary_search._collect_candidates",
+            return_value=(tier1_only, [], 2),
+        ),
+        patch(
+            "agents.documentary_search._enrich_with_excerpts",
+            side_effect=lambda rows: rows,
+        ),
+        patch(
+            "agents.documentary_search._judge_documentary_candidates",
+            side_effect=[
+                (
+                    [
+                        {
+                            **tier1_only[0],
+                            "reference_type": "museum_archive",
+                            "evidence_scope": "context_reference",
+                            "verification_note": "expo",
+                            "evidence_quote": "Context only.",
+                            "evidence_tier": 1,
+                            "role_label": "EXPOSICIÓN MUSEÍSTICA",
+                        }
+                    ],
+                    ["[DOC_REF] REJECT other"],
+                ),
+                (
+                    [
+                        {
+                            **rescue_shell,
+                            "reference_type": "official_catalog",
+                            "evidence_scope": "object_proof",
+                            "verification_note": "pat",
+                            "evidence_quote": "Patent document 3810750.",
+                            "evidence_tier": 2,
+                            "role_label": "REGISTRO DE PATENTE",
+                        }
+                    ],
+                    [],
+                ),
+            ],
+        ),
+        patch(
+            "agents.documentary_search._plan_rescue_query",
+            return_value=None,
+        ),
+        patch(
+            "agents.documentary_search._serper_documentary_search",
+            side_effect=_capture_rescue_serper,
+        ),
+    ):
+        _refs, traces, _summary = resolve_documentary_references(forensic, client=MagicMock())
+    assert any("Rescate determinista" in line for line in traces)
+    assert serper_queries
+    assert "3810750" in serper_queries[0].casefold()
