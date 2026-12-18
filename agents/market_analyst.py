@@ -887,6 +887,12 @@ class MarketIntelligenceAgent:
             }
             if prior.visual_verdict in {"EXACT_VISUAL", "VISUAL_MISMATCH"}:
                 update["match_tier"] = prior.match_tier
+            elif str(prior.visual_verdict or "").strip().upper() == "SIMILAR_VISUAL":
+                if str(comp.match_tier or "").strip().upper() == "EXACT_MATCH":
+                    prior_tier = str(prior.match_tier or "").strip().upper()
+                    update["match_tier"] = (
+                        prior.match_tier if prior_tier != "EXACT_MATCH" else "CLOSE_VARIANT"
+                    )
             if prior.visual_verdict == "VISUAL_MISMATCH" or prior.visual_completeness_mismatch:
                 update["what_differs"] = prior.what_differs
             if "enlace original inaccesible o expirado" in (prior.what_differs or "").casefold():

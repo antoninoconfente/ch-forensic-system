@@ -7,6 +7,7 @@ import requests
 from agents.market_analyst import _is_non_lot_directory_url
 from agents.schemas import MarketComparable
 from agents.visual_judge import (
+    _apply_verdict,
     _extract_meta_image,
     _fetch_serper_image_fallback,
     resolve_comparable_thumbnails,
@@ -566,3 +567,32 @@ def test_visual_judge_sends_up_to_three_evidence_photos(monkeypatch, tmp_path):
         "FOTO DEL EXPEDIENTE 3 DE 3.",
     ]
     assert updated[0].visual_verdict == "SIMILAR_VISUAL"
+
+
+def test_apply_verdict_similar_visual_degrades_exact_match_to_close_variant():
+    comp = _comp(match_tier="EXACT_MATCH")
+    applied = _apply_verdict(
+        comp,
+        "https://img.example/thumb.jpg",
+        {
+            "visual_verdict": "SIMILAR_VISUAL",
+            "visual_audit_note": "perfil distinto",
+            "completeness_mismatch": False,
+        },
+    )
+    assert applied.visual_verdict == "SIMILAR_VISUAL"
+    assert applied.match_tier == "CLOSE_VARIANT"
+
+
+def test_apply_verdict_similar_visual_does_not_upgrade_category_proxy():
+    comp = _comp(match_tier="CATEGORY_PROXY")
+    applied = _apply_verdict(
+        comp,
+        "",
+        {
+            "visual_verdict": "SIMILAR_VISUAL",
+            "visual_audit_note": "categoría aproximada",
+            "completeness_mismatch": False,
+        },
+    )
+    assert applied.match_tier == "CATEGORY_PROXY"

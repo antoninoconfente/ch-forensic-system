@@ -136,7 +136,10 @@ def compute_statistical_anchor(
         completeness = bool(getattr(comp, "visual_completeness_mismatch", False))
         if raw_eur is None and verdict != "VISUAL_MISMATCH":
             continue
-        tier = comp.match_tier or ""
+        tier = str(comp.match_tier or "").strip()
+        verdict_upper = str(verdict or "").strip().upper()
+        if verdict_upper == "SIMILAR_VISUAL" and tier.upper() == "EXACT_MATCH":
+            tier = "CLOSE_VARIANT"
         if verdict == "VISUAL_MISMATCH":
             rows.append(
                 {
@@ -154,9 +157,9 @@ def compute_statistical_anchor(
                 }
             )
             continue
-        if tier == "EXACT_MATCH":
+        if tier.upper() == "EXACT_MATCH":
             exact_count += 1
-        elif tier == "CLOSE_VARIANT":
+        elif tier.upper() == "CLOSE_VARIANT":
             close_count += 1
         effective = _effective_eur(raw_eur, comp.price_type or "", liquidity_discount)
         weight = _weight_for(tier)

@@ -97,6 +97,25 @@ def test_fx_and_active_listing_discount():
     assert anchor["confidence_cap"] == 80
 
 
+def test_similar_visual_exact_match_tier_counts_as_close_for_confidence_cap():
+    anchor = compute_statistical_anchor(
+        [
+            _comp(
+                match_tier="EXACT_MATCH",
+                visual_verdict="SIMILAR_VISUAL",
+                price_estimate="100 EUR",
+                price_type="sold_auction",
+                source="Catawiki",
+                url="https://www.catawiki.com/l/1",
+            ),
+        ]
+    )
+    assert anchor["exact_count"] == 0
+    assert anchor["close_count"] >= 1
+    assert anchor["confidence_cap"] <= 60
+    assert anchor["confidence_cap"] != 80
+
+
 def test_confidence_cap_follows_match_tier():
     exact = compute_statistical_anchor(
         [

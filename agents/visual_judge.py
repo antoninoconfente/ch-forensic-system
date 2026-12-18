@@ -595,6 +595,10 @@ def _apply_verdict(comp: MarketComparable, thumbnail: str, item: dict) -> Market
     }
     if verdict == "EXACT_VISUAL":
         update["match_tier"] = "EXACT_MATCH"
+    elif verdict == "SIMILAR_VISUAL":
+        current_tier = str(comp.match_tier or "").strip().upper()
+        if current_tier == "EXACT_MATCH":
+            update["match_tier"] = "CLOSE_VARIANT"
     elif verdict == "VISUAL_MISMATCH":
         update["match_tier"] = "INSUFFICIENT_DATA"
         update["what_differs"] = _prepend_note(comp.what_differs, note)

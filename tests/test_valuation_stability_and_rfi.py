@@ -364,6 +364,38 @@ def test_visual_rescue_prompt_requires_brand_anchor_and_negative_exclusions():
     assert "operadores negativos" in system.casefold()
 
 
+def test_restore_visual_judgement_blocks_similar_visual_re_escalation_to_exact():
+    agent = MarketIntelligenceAgent()
+    judged = [
+        MarketComparable(
+            title="Lote variante",
+            url="https://auction.example.com/lot-1",
+            visual_verdict="SIMILAR_VISUAL",
+            visual_audit_note="modelo distinto",
+            visual_completeness_mismatch=False,
+            thumbnail_url="https://img.example/1.jpg",
+            match_tier="CLOSE_VARIANT",
+        ),
+    ]
+    revised = MarketValuationReport(
+        estimated_value_low=50,
+        estimated_value_high=100,
+        external_comparables=[
+            {
+                "title": "Lote variante",
+                "url": "https://auction.example.com/lot-1",
+                "price_estimate": "80 EUR",
+                "match_tier": "EXACT_MATCH",
+            },
+        ],
+    )
+    restored = agent._restore_visual_judgement(revised, judged)
+    kept = restored.external_comparables[0]
+    assert kept.visual_verdict == "SIMILAR_VISUAL"
+    assert kept.match_tier == "CLOSE_VARIANT"
+    assert kept.match_tier != "EXACT_MATCH"
+
+
 def test_recalculate_allows_new_report_when_no_prior_computable():
     meta = _forensic_metadata(with_open_rfi=False)
     meta["market_valuation_report"] = {
