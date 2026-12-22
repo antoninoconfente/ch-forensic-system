@@ -1280,6 +1280,69 @@ def _best_tier2_parent(approved: list[dict]) -> dict | None:
     return parents[0]
 
 
+_GAP_BRAND_KEY_HINTS = (
+    "marca",
+    "brand",
+    "fabricante",
+    "maker",
+    "manufacturer",
+    "firma",
+    "casa",
+    "autor",
+)
+_GAP_USELESS_BRAND = frozenset(
+    {"", "-", "—", "n/a", "na", "no determinado", "desconocido", "sin marca"}
+)
+
+
+def _brand_value_usable(raw: object) -> str:
+    text = str(raw or "").strip()
+    if text.casefold() in _GAP_USELESS_BRAND:
+        return ""
+    return text
+
+
+def _extract_gap_identity(forensic: dict) -> tuple[str, str, str]:
+    sample_title = str(forensic.get("suggested_title") or "").strip()
+    category = str(
+        forensic.get("category_name") or forensic.get("taxonomy_key") or "General"
+    ).strip()
+    brand = ""
+    attrs = forensic.get("key_attributes")
+    if isinstance(attrs, dict):
+        for key, value in attrs.items():
+            key_fold = str(key or "").casefold()
+            if not any(hint in key_fold for hint in _GAP_BRAND_KEY_HINTS):
+                continue
+            picked = _brand_value_usable(value)
+            if picked:
+                brand = picked
+                break
+    elif isinstance(attrs, list):
+        for item in attrs:
+            if isinstance(item, dict):
+                for key, value in item.items():
+                    key_fold = str(key or "").casefold()
+                    if not any(hint in key_fold for hint in _GAP_BRAND_KEY_HINTS):
+                        continue
+                    picked = _brand_value_usable(value)
+                    if picked:
+                        brand = picked
+                        break
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                key_fold = str(item[0] or "").casefold()
+                if any(hint in key_fold for hint in _GAP_BRAND_KEY_HINTS):
+                    picked = _brand_value_usable(item[1])
+                    if picked:
+                        brand = picked
+                        break
+            if brand:
+                break
+    if not brand:
+        brand = "Sin marca identificada"
+    return brand, category, sample_title
+
+
 def resolve_documentary_references(
     forensic_report: ForensicReport | dict,
     *,
@@ -1472,6 +1535,23 @@ def resolve_documentary_references(
             f"{audited} página(s) auditada(s) sin hallar ficha pública indexada "
             "que acredite el objeto o el punzón con prueba literal."
         )
+        gap_brand, gap_category, gap_title = _extract_gap_identity(forensic)
+        try:
+            from database.client import record_documentary_gap
+
+            gap_row = record_documentary_gap(
+                gap_brand,
+                gap_category,
+                case_id=case_id,
+                sample_title=gap_title,
+            )
+            if gap_row:
+                traces.append(
+                    f"[DOC_REF] Laguna registrada en radar: {gap_brand} · {gap_category} "
+                    f"(impacto={gap_row['hit_count']})"
+                )
+        except Exception as exc:
+            _doc_log(f"[DOC_REF] Registro de laguna omitido (DB): {exc}")
         traces.append(f"[DOC_REF] {search_summary}")
     for line in traces:
         if line.startswith("[DOC_REF]"):

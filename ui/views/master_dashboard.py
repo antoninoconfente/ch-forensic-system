@@ -26,6 +26,7 @@ from database.client import (
     update_user_role,
 )
 from ui.theme import EDITORIAL_CSS, editorial_button
+from ui.views.library_keeper_panel import render_library_keeper_section
 
 _USER_ROLE_OPTIONS = ["analyst", "viewer", "admin", "master"]
 
@@ -532,6 +533,8 @@ def build_master_dashboard_view() -> None:
                         operations_console.refresh()
 
                     editorial_button("MARCAR RESUELTA", on_click=mark_resolved, small=True)
+
+        render_library_keeper_section()
 
         # —— 4. Gobierno de usuarios ——
         ui.html("<span class='micro-coord mt-4'>GOBIERNO REAL DE USUARIOS</span>")

@@ -1,12 +1,14 @@
 """Cliente Supabase y repositorio SQLAlchemy. No arranca la interfaz."""
 
 import os
+import re
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.orm import selectinload, sessionmaker
 from supabase import create_client
 
@@ -15,14 +17,19 @@ from database.models import (
     Base,
     Case,
     CaseEmbedding,
+    CatalogChunk,
     Client,
+    DocumentaryGap,
     DomainRubric,
     Evidence,
     FinOpsMetric,
     GemologyData,
     Lot,
+    ReferenceCatalog,
     SystemAlert,
     UserProfile,
+    VALID_CATALOG_STATUSES,
+    VALID_GAP_STATUSES,
     VALID_USER_ROLES,
 )
 
@@ -114,6 +121,16 @@ def init_db() -> None:
                     """
                     CREATE INDEX IF NOT EXISTS ix_case_embeddings_hnsw
                     ON case_embeddings
+                    USING hnsw (embedding vector_cosine_ops)
+                    """
+                ))
+            except Exception:
+                pass
+            try:
+                connection.execute(text(
+                    """
+                    CREATE INDEX IF NOT EXISTS ix_catalog_chunks_hnsw
+                    ON catalog_chunks
                     USING hnsw (embedding vector_cosine_ops)
                     """
                 ))
@@ -2377,3 +2394,264 @@ def list_user_profiles(limit: int = 100) -> list[dict]:
     except Exception as exc:
         print(f"[DB] list_user_profiles falló: {exc}", flush=True)
         return []
+
+
+def normalize_vault_key(value: str | None, fallback: str = "general") -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return fallback
+    decomposed = unicodedata.normalize("NFKD", raw)
+    asciiish = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^a-zA-Z0-9\s]", " ", asciiish.lower())
+    collapsed = " ".join(cleaned.split())
+    return collapsed or fallback
+
+
+def _documentary_gap_to_dict(row: DocumentaryGap) -> dict:
+    return {
+        "id": row.id,
+        "brand_norm": row.brand_norm,
+        "category_norm": row.category_norm,
+        "display_brand": row.display_brand,
+        "display_category": row.display_category,
+        "hit_count": int(row.hit_count or 0),
+        "last_case_id": row.last_case_id,
+        "sample_title": row.sample_title,
+        "status": row.status,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def _reference_catalog_to_dict(row: ReferenceCatalog, *, chunk_count: int = 0) -> dict:
+    return {
+        "id": row.id,
+        "brand_norm": row.brand_norm,
+        "category_norm": row.category_norm,
+        "title": row.title,
+        "publication_year": row.publication_year,
+        "source_provider": row.source_provider,
+        "source_url": row.source_url,
+        "storage_ref": row.storage_ref,
+        "status": row.status,
+        "page_count": int(row.page_count or 0),
+        "ocr_mode": row.ocr_mode,
+        "quality_summary": row.quality_summary,
+        "reviewed_by": row.reviewed_by,
+        "chunk_count": int(chunk_count),
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def record_documentary_gap(
+    brand: str | None,
+    category: str | None,
+    *,
+    case_id: str | None = None,
+    sample_title: str | None = None,
+) -> dict | None:
+    display_brand = str(brand or "").strip() or "Sin marca identificada"
+    display_category = str(category or "").strip() or "General"
+    brand_norm = normalize_vault_key(display_brand, fallback="sin_marca")
+    category_norm = normalize_vault_key(display_category, fallback="general")
+    case_ref = (case_id or "").strip() or None
+    title_sample = (sample_title or "").strip() or None
+    now = datetime.now(timezone.utc)
+    try:
+        with SessionLocal() as session:
+            row = session.scalar(
+                select(DocumentaryGap).where(
+                    DocumentaryGap.brand_norm == brand_norm,
+                    DocumentaryGap.category_norm == category_norm,
+                )
+            )
+            if row is None:
+                row = DocumentaryGap(
+                    id=f"gap_{uuid.uuid4().hex[:12]}",
+                    brand_norm=brand_norm,
+                    category_norm=category_norm,
+                    display_brand=display_brand,
+                    display_category=display_category,
+                    hit_count=1,
+                    last_case_id=case_ref,
+                    sample_title=title_sample,
+                    status="open",
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(row)
+            else:
+                row.hit_count = int(row.hit_count or 0) + 1
+                if case_ref:
+                    row.last_case_id = case_ref
+                if title_sample:
+                    row.sample_title = title_sample
+                row.updated_at = now
+            session.commit()
+            session.refresh(row)
+            session.expunge(row)
+            return _documentary_gap_to_dict(row)
+    except Exception as exc:
+        print(f"[VAULT] record_documentary_gap falló: {exc}", flush=True)
+        return None
+
+
+def list_documentary_gaps(status: str | None = None, limit: int = 100) -> list[dict]:
+    try:
+        with SessionLocal() as session:
+            stmt = select(DocumentaryGap).order_by(
+                DocumentaryGap.hit_count.desc(),
+                DocumentaryGap.updated_at.desc(),
+            )
+            status_key = (status or "").strip().lower()
+            if status_key and status_key != "all":
+                stmt = stmt.where(DocumentaryGap.status == status_key)
+            stmt = stmt.limit(max(1, int(limit)))
+            rows = session.scalars(stmt).all()
+            return [_documentary_gap_to_dict(row) for row in rows]
+    except Exception as exc:
+        print(f"[VAULT] list_documentary_gaps falló: {exc}", flush=True)
+        return []
+
+
+def update_documentary_gap_status(gap_id: str, status: str) -> bool:
+    status_key = (status or "").strip().lower()
+    if status_key not in VALID_GAP_STATUSES:
+        return False
+    gid = (gap_id or "").strip()
+    if not gid:
+        return False
+    try:
+        with SessionLocal() as session:
+            row = session.get(DocumentaryGap, gid)
+            if row is None:
+                return False
+            row.status = status_key
+            row.updated_at = datetime.now(timezone.utc)
+            session.commit()
+            return True
+    except Exception as exc:
+        print(f"[VAULT] update_documentary_gap_status falló: {exc}", flush=True)
+        return False
+
+
+def list_reference_catalogs(status: str | None = None, limit: int = 100) -> list[dict]:
+    try:
+        with SessionLocal() as session:
+            chunk_counts = (
+                select(
+                    CatalogChunk.catalog_id,
+                    func.count(CatalogChunk.id).label("chunk_count"),
+                )
+                .group_by(CatalogChunk.catalog_id)
+                .subquery()
+            )
+            stmt = (
+                select(ReferenceCatalog, func.coalesce(chunk_counts.c.chunk_count, 0))
+                .outerjoin(chunk_counts, ReferenceCatalog.id == chunk_counts.c.catalog_id)
+                .order_by(ReferenceCatalog.updated_at.desc())
+            )
+            status_key = (status or "").strip().lower()
+            if status_key and status_key != "all":
+                stmt = stmt.where(ReferenceCatalog.status == status_key)
+            stmt = stmt.limit(max(1, int(limit)))
+            rows = session.execute(stmt).all()
+            return [
+                _reference_catalog_to_dict(catalog, chunk_count=int(count or 0))
+                for catalog, count in rows
+            ]
+    except Exception as exc:
+        print(f"[VAULT] list_reference_catalogs falló: {exc}", flush=True)
+        return []
+
+
+def update_reference_catalog_status(
+    catalog_id: str,
+    status: str,
+    *,
+    reviewed_by: str | None = None,
+) -> bool:
+    status_key = (status or "").strip().lower()
+    if status_key not in VALID_CATALOG_STATUSES:
+        return False
+    cid = (catalog_id or "").strip()
+    if not cid:
+        return False
+    try:
+        with SessionLocal() as session:
+            row = session.get(ReferenceCatalog, cid)
+            if row is None:
+                return False
+            row.status = status_key
+            if reviewed_by is not None:
+                reviewer = (reviewed_by or "").strip()
+                row.reviewed_by = reviewer or None
+            row.updated_at = datetime.now(timezone.utc)
+            session.commit()
+            return True
+    except Exception as exc:
+        print(f"[VAULT] update_reference_catalog_status falló: {exc}", flush=True)
+        return False
+
+
+def delete_reference_catalog(catalog_id: str) -> bool:
+    cid = (catalog_id or "").strip()
+    if not cid:
+        return False
+    try:
+        with SessionLocal() as session:
+            row = session.get(ReferenceCatalog, cid)
+            if row is None:
+                return False
+            session.delete(row)
+            session.commit()
+            return True
+    except Exception as exc:
+        print(f"[VAULT] delete_reference_catalog falló: {exc}", flush=True)
+        return False
+
+
+def get_library_keeper_summary() -> dict:
+    defaults = {
+        "open_gaps": 0,
+        "quarantine_catalogs": 0,
+        "approved_catalogs": 0,
+        "total_chunks": 0,
+    }
+    try:
+        with SessionLocal() as session:
+            open_gaps = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(DocumentaryGap)
+                    .where(DocumentaryGap.status == "open")
+                )
+                or 0
+            )
+            quarantine_catalogs = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(ReferenceCatalog)
+                    .where(ReferenceCatalog.status == "quarantine")
+                )
+                or 0
+            )
+            approved_catalogs = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(ReferenceCatalog)
+                    .where(ReferenceCatalog.status == "approved")
+                )
+                or 0
+            )
+            total_chunks = int(session.scalar(select(func.count()).select_from(CatalogChunk)) or 0)
+            return {
+                "open_gaps": open_gaps,
+                "quarantine_catalogs": quarantine_catalogs,
+                "approved_catalogs": approved_catalogs,
+                "total_chunks": total_chunks,
+            }
+    except Exception as exc:
+        print(f"[VAULT] get_library_keeper_summary falló: {exc}", flush=True)
+        return dict(defaults)
