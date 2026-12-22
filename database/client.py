@@ -68,6 +68,7 @@ _CONTENT_TYPES = {
     ".jpeg": "image/jpeg",
     ".png": "image/png",
     ".webp": "image/webp",
+    ".pdf": "application/pdf",
 }
 
 
@@ -943,6 +944,50 @@ def upload_evidence_to_storage(local_path: str, file_name: str) -> str:
         file_options={"content-type": content_type, "upsert": "true"},
     )
     return object_path
+
+
+def upload_catalog_pdf_to_storage(local_path: str, catalog_id: str) -> str:
+    """Sube un catálogo PDF al bucket privado bajo reference_catalogs/{catalog_id}.pdf."""
+    cid = str(catalog_id or "").strip()
+    if not cid:
+        raise ValueError("catalog_id obligatorio para subir PDF de catálogo.")
+    path = Path(local_path)
+    object_path = f"reference_catalogs/{cid}.pdf"
+    payload = path.read_bytes()
+    bucket = _storage_bucket()
+    bucket.upload(
+        object_path,
+        payload,
+        file_options={"content-type": "application/pdf", "upsert": "true"},
+    )
+    return object_path
+
+
+def download_catalog_pdf_from_storage(storage_ref: str, dest_path: str) -> str:
+    """Descarga un PDF del bucket y lo escribe en dest_path."""
+    clean_path = _clean_storage_path_for_signing(storage_ref)
+    if not clean_path:
+        raise ValueError("storage_ref vacío o inválido")
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    data = _storage_bucket().download(clean_path)
+    if hasattr(data, "__await__"):
+        raise RuntimeError("download asíncrono no soportado en catalog ingestor")
+    payload = bytes(data) if data is not None else b""
+    dest.write_bytes(payload)
+    return str(dest)
+
+
+def delete_catalog_pdf_from_storage(storage_ref: str | None) -> bool:
+    clean_path = _clean_storage_path_for_signing(str(storage_ref or ""))
+    if not clean_path:
+        return False
+    try:
+        _storage_bucket().remove([clean_path])
+        return True
+    except Exception as exc:
+        print(f"[STORAGE] delete_catalog_pdf_from_storage falló ({clean_path}): {exc}", flush=True)
+        return False
 
 
 def get_signed_evidence_url(storage_path: str, expires_in: int = 3600) -> str:
@@ -2595,18 +2640,161 @@ def update_reference_catalog_status(
         return False
 
 
+def create_reference_catalog(
+    *,
+    catalog_id: str | None = None,
+    brand: str,
+    category: str,
+    title: str,
+    publication_year: int | None = None,
+    source_provider: str = "manual_upload",
+    source_url: str | None = None,
+    storage_ref: str | None = None,
+    page_count: int = 0,
+    ocr_mode: str = "pending",
+    quality_summary: str | None = None,
+    status: str = "quarantine",
+) -> dict | None:
+    display_brand = str(brand or "").strip() or "Sin marca identificada"
+    display_category = str(category or "").strip() or "General"
+    brand_norm = normalize_vault_key(display_brand, fallback="sin_marca")
+    category_norm = normalize_vault_key(display_category, fallback="general")
+    status_key = (status or "quarantine").strip().lower()
+    if status_key not in VALID_CATALOG_STATUSES:
+        status_key = "quarantine"
+    cid = (catalog_id or "").strip() or f"cat_{uuid.uuid4().hex[:12]}"
+    now = datetime.now(timezone.utc)
+    try:
+        with SessionLocal() as session:
+            row = ReferenceCatalog(
+                id=cid,
+                brand_norm=brand_norm,
+                category_norm=category_norm,
+                title=str(title or "").strip() or "Catálogo sin título",
+                publication_year=publication_year,
+                source_provider=(source_provider or "manual_upload").strip(),
+                source_url=(source_url or "").strip() or None,
+                storage_ref=(storage_ref or "").strip() or None,
+                status=status_key,
+                page_count=int(page_count or 0),
+                ocr_mode=(ocr_mode or "pending").strip(),
+                quality_summary=(quality_summary or "").strip() or None,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+            session.expunge(row)
+            return _reference_catalog_to_dict(row, chunk_count=0)
+    except Exception as exc:
+        print(f"[VAULT] create_reference_catalog falló: {exc}", flush=True)
+        return None
+
+
+def get_reference_catalog(catalog_id: str) -> dict | None:
+    cid = (catalog_id or "").strip()
+    if not cid:
+        return None
+    try:
+        with SessionLocal() as session:
+            row = session.get(ReferenceCatalog, cid)
+            if row is None:
+                return None
+            chunk_count = int(
+                session.scalar(
+                    select(func.count())
+                    .select_from(CatalogChunk)
+                    .where(CatalogChunk.catalog_id == cid)
+                )
+                or 0
+            )
+            session.expunge(row)
+            return _reference_catalog_to_dict(row, chunk_count=chunk_count)
+    except Exception as exc:
+        print(f"[VAULT] get_reference_catalog falló: {exc}", flush=True)
+        return None
+
+
+def replace_catalog_chunks(catalog_id: str, chunks: list[dict]) -> int:
+    cid = (catalog_id or "").strip()
+    if not cid:
+        return 0
+    try:
+        with SessionLocal() as session:
+            session.execute(
+                CatalogChunk.__table__.delete().where(CatalogChunk.catalog_id == cid)
+            )
+            inserted = 0
+            now = datetime.now(timezone.utc)
+            for item in chunks or []:
+                if not isinstance(item, dict):
+                    continue
+                embedding = item.get("embedding")
+                if not isinstance(embedding, list) or len(embedding) != _EMBEDDING_DIM:
+                    continue
+                text_body = str(item.get("content_text") or "").strip()
+                if not text_body:
+                    continue
+                session.add(
+                    CatalogChunk(
+                        id=f"chk_{uuid.uuid4().hex[:12]}",
+                        catalog_id=cid,
+                        page_number=int(item.get("page_number") or 0),
+                        section_title=(str(item.get("section_title") or "").strip() or None),
+                        content_text=text_body,
+                        embedding=[float(v) for v in embedding],
+                        created_at=now,
+                    )
+                )
+                inserted += 1
+            session.commit()
+            return inserted
+    except Exception as exc:
+        print(f"[VAULT] replace_catalog_chunks falló: {exc}", flush=True)
+        return 0
+
+
+def mark_matching_gap_covered(brand_norm: str, category_norm: str) -> bool:
+    bkey = (brand_norm or "").strip()
+    ckey = (category_norm or "").strip()
+    if not bkey or not ckey:
+        return False
+    try:
+        with SessionLocal() as session:
+            row = session.scalar(
+                select(DocumentaryGap).where(
+                    DocumentaryGap.brand_norm == bkey,
+                    DocumentaryGap.category_norm == ckey,
+                    DocumentaryGap.status == "open",
+                )
+            )
+            if row is None:
+                return False
+            row.status = "covered"
+            row.updated_at = datetime.now(timezone.utc)
+            session.commit()
+            return True
+    except Exception as exc:
+        print(f"[VAULT] mark_matching_gap_covered falló: {exc}", flush=True)
+        return False
+
+
 def delete_reference_catalog(catalog_id: str) -> bool:
     cid = (catalog_id or "").strip()
     if not cid:
         return False
+    storage_ref: str | None = None
     try:
         with SessionLocal() as session:
             row = session.get(ReferenceCatalog, cid)
             if row is None:
                 return False
+            storage_ref = row.storage_ref
             session.delete(row)
             session.commit()
-            return True
+        delete_catalog_pdf_from_storage(storage_ref)
+        return True
     except Exception as exc:
         print(f"[VAULT] delete_reference_catalog falló: {exc}", flush=True)
         return False

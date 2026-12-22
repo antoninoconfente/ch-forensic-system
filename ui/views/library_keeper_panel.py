@@ -15,6 +15,11 @@ from database.client import (
     update_documentary_gap_status,
     update_reference_catalog_status,
 )
+from services.catalog_ingestor import (
+    MAX_CATALOG_PDF_MB,
+    approve_and_index_catalog,
+    ingest_manual_pdf_to_quarantine,
+)
 from ui.theme import editorial_button
 
 _CH_CARD = "w-full border border-[#e3dec3] bg-white rounded-none shadow-none"
@@ -45,6 +50,26 @@ _CATALOG_STATUS_OPTIONS = {
 }
 
 
+async def _extract_pdf_upload_bytes(event) -> tuple[str, bytes]:
+    """Misma convención de bytes que app._extract_upload_bytes, aceptando solo PDF."""
+    raw_name = getattr(event, "name", None)
+    if not raw_name and hasattr(event, "file"):
+        raw_name = getattr(event.file, "name", "catalog.pdf")
+    raw_name = str(raw_name or "catalog.pdf")
+
+    if hasattr(event, "content") and event.content is not None:
+        data = event.content.read()
+        if hasattr(data, "__await__"):
+            data = await data
+    elif hasattr(event, "file") and event.file is not None:
+        read_res = event.file.read()
+        data = await read_res if hasattr(read_res, "__await__") else read_res
+    else:
+        data = b""
+
+    return raw_name, bytes(data or b"")
+
+
 def render_library_keeper_section() -> None:
     if not is_master():
         return
@@ -54,6 +79,141 @@ def render_library_keeper_section() -> None:
         "catalog_filter": "all",
     }
     pending_delete: dict = {"catalog_id": "", "title": ""}
+    upload_form: dict = {
+        "brand": "",
+        "category": "",
+        "title": "",
+        "year": "",
+        "source_url": "",
+        "pdf_bytes": b"",
+        "pdf_name": "",
+    }
+
+    with ui.dialog() as upload_pdf_dialog, ui.card().classes(
+        f"{_CH_CARD} p-6 gap-4 min-w-[360px] max-w-xl w-full"
+    ):
+        ui.html("<span class='micro-coord'>INGESTA MANUAL PDF → CUARENTENA</span>")
+        upload_brand = ui.input(label="Marca").classes("w-full border border-[#141413]")
+        upload_category = ui.input(label="Categoría").classes("w-full border border-[#141413]")
+        upload_title = ui.input(label="Título del catálogo").classes("w-full border border-[#141413]")
+        upload_year = ui.input(label="Año de publicación (opcional)").classes(
+            "w-full border border-[#141413]"
+        )
+        upload_source = ui.input(label="URL de origen (opcional)").classes(
+            "w-full border border-[#141413]"
+        )
+        upload_file_label = ui.label("Ningún PDF seleccionado").classes(
+            f"text-xs font-sans {_CH_MUTED}"
+        )
+
+        async def handle_pdf_upload(event) -> None:
+            name, data = await _extract_pdf_upload_bytes(event)
+            if not data:
+                ui.notify("No se leyeron bytes del PDF", type="warning")
+                return
+            if len(data) > MAX_CATALOG_PDF_MB * 1024 * 1024:
+                ui.notify(f"Máximo {MAX_CATALOG_PDF_MB} MB por catálogo", type="negative")
+                return
+            upload_form["pdf_bytes"] = data
+            upload_form["pdf_name"] = name
+            size_mb = len(data) / (1024 * 1024)
+            upload_file_label.text = f"{name} · {size_mb:.2f} MB"
+
+        ui.upload(
+            label=f"SELECCIONAR PDF (máx. {MAX_CATALOG_PDF_MB} MB)",
+            auto_upload=True,
+            on_upload=handle_pdf_upload,
+        ).props("accept=.pdf flat").classes("w-full editorial-uploader")
+
+        def _reset_upload_dialog() -> None:
+            upload_form.update(
+                {
+                    "brand": "",
+                    "category": "",
+                    "title": "",
+                    "year": "",
+                    "source_url": "",
+                    "pdf_bytes": b"",
+                    "pdf_name": "",
+                }
+            )
+            upload_brand.value = ""
+            upload_category.value = ""
+            upload_title.value = ""
+            upload_year.value = ""
+            upload_source.value = ""
+            upload_file_label.text = "Ningún PDF seleccionado"
+
+        def open_upload_dialog(
+            *,
+            brand: str = "",
+            category: str = "",
+            title: str = "",
+        ) -> None:
+            upload_brand.value = brand
+            upload_category.value = category
+            upload_title.value = title
+            upload_year.value = ""
+            upload_source.value = ""
+            upload_form["brand"] = brand
+            upload_form["category"] = category
+            upload_form["title"] = title
+            upload_form["pdf_bytes"] = b""
+            upload_form["pdf_name"] = ""
+            upload_file_label.text = "Ningún PDF seleccionado"
+            upload_pdf_dialog.open()
+
+        async def submit_upload_to_quarantine() -> None:
+            brand = (upload_brand.value or "").strip()
+            category = (upload_category.value or "").strip()
+            title = (upload_title.value or "").strip()
+            pdf_bytes = upload_form.get("pdf_bytes") or b""
+            if not brand or not category or not title:
+                ui.notify("Marca, categoría y título son obligatorios", type="warning")
+                return
+            if not pdf_bytes:
+                ui.notify("Seleccione un archivo PDF", type="warning")
+                return
+            year_raw = (upload_year.value or "").strip()
+            pub_year: int | None = None
+            if year_raw:
+                try:
+                    pub_year = int(year_raw)
+                except ValueError:
+                    ui.notify("Año de publicación inválido", type="warning")
+                    return
+            source_url = (upload_source.value or "").strip() or None
+            filename = str(upload_form.get("pdf_name") or "catalogo.pdf")
+            try:
+                result = await run.io_bound(
+                    ingest_manual_pdf_to_quarantine,
+                    pdf_bytes,
+                    filename=filename,
+                    brand=brand,
+                    category=category,
+                    title=title,
+                    publication_year=pub_year,
+                    source_url=source_url,
+                )
+            except (ValueError, RuntimeError) as exc:
+                ui.notify(str(exc), type="negative")
+                return
+            except Exception as exc:
+                ui.notify(f"Error en ingesta: {exc}", type="negative")
+                return
+            summary = str(result.get("quality_summary") or "PDF en cuarentena")
+            ui.notify(summary, type="positive", timeout=8000)
+            _reset_upload_dialog()
+            upload_pdf_dialog.close()
+            keeper_panel.refresh()
+
+        with ui.row().classes("w-full justify-end gap-3 pt-2"):
+            editorial_button("CANCELAR", on_click=upload_pdf_dialog.close, small=True)
+            editorial_button(
+                "SUBIR A CUARENTENA (0 TOKENS)",
+                on_click=submit_upload_to_quarantine,
+                small=True,
+            )
 
     with ui.dialog() as delete_catalog_dialog, ui.card().classes(f"{_CH_CARD} p-6 gap-4 min-w-[320px] max-w-lg"):
         delete_catalog_prompt = ui.label("").classes("text-sm font-sans")
@@ -88,7 +248,9 @@ def render_library_keeper_section() -> None:
                     f"<p class='m-0 text-sm font-sans {_CH_MUTED}'>"
                     "Radar de lagunas periciales y bandeja de cuarentena de catálogos.</p>"
                 )
-            editorial_button("ACTUALIZAR BÓVEDA", on_click=keeper_panel.refresh, small=True)
+            with ui.row().classes("gap-2 items-center"):
+                editorial_button("+ SUBIR PDF", on_click=lambda: open_upload_dialog(), small=True)
+                editorial_button("ACTUALIZAR BÓVEDA", on_click=keeper_panel.refresh, small=True)
 
         ui.html("<span class='micro-coord mt-4'>INDICADORES BÓVEDA</span>")
         with ui.row().classes("w-full gap-4 flex-wrap"):
@@ -169,6 +331,24 @@ def render_library_keeper_section() -> None:
                             ui.label(status.upper()).classes("micro-coord")
 
                             with ui.row().classes("gap-1 flex-wrap"):
+                                display_brand = str(gap.get("display_brand") or "")
+                                display_category = str(gap.get("display_category") or "")
+                                suggested_title = (
+                                    f"Catálogo {display_brand} — {display_category}".strip(" —")
+                                )
+
+                                def prefill_upload(
+                                    brand: str = display_brand,
+                                    category: str = display_category,
+                                    title: str = suggested_title,
+                                ) -> None:
+                                    open_upload_dialog(brand=brand, category=category, title=title)
+
+                                editorial_button(
+                                    "SUBIR PDF",
+                                    on_click=prefill_upload,
+                                    small=True,
+                                )
                                 if status == "open":
 
                                     async def mark_covered(gap_id: str = gid) -> None:
@@ -200,8 +380,9 @@ def render_library_keeper_section() -> None:
 
             ui.html(
                 f"<p class='text-xs font-sans {_CH_MUTED} m-0 pt-3 border-t {_CH_RULE}'>"
-                "La ingesta manual de PDF (Fase B.2) y el agente de captura automática "
-                "<em>Library Keeper</em> (Fase B.3) se conectarán directamente sobre estas lagunas.</p>"
+                "Ingesta manual de PDF activa desde esta consola (pre-diagnóstico 0 tokens → cuarentena). "
+                "El agente automático <em>Library Keeper</em> (Fase B.3) ampliará la captura sobre "
+                "estas lagunas.</p>"
             )
 
         ui.html("<span class='micro-coord mt-8'>BÓVEDA Y BANDEJA DE CUARENTENA</span>")
@@ -247,7 +428,40 @@ def render_library_keeper_section() -> None:
                         pages = int(catalog.get("page_count") or 0)
                         chunks = int(catalog.get("chunk_count") or 0)
 
+                        storage_ref = str(catalog.get("storage_ref") or "").strip()
+                        needs_index = bool(storage_ref) and (
+                            chunks == 0 or cat_status == "quarantine"
+                        )
+
                         async def approve_catalog(catalog_id: str = cid) -> None:
+                            if needs_index:
+                                ui.notify(
+                                    "Indexando catálogo en pgvector (streaming)…",
+                                    type="info",
+                                    timeout=4000,
+                                )
+                                try:
+                                    result = await run.io_bound(
+                                        approve_and_index_catalog,
+                                        catalog_id,
+                                        reviewed_by=session_email,
+                                    )
+                                except (ValueError, RuntimeError) as exc:
+                                    ui.notify(str(exc), type="negative")
+                                    return
+                                except Exception as exc:
+                                    ui.notify(f"Error al indexar: {exc}", type="negative")
+                                    return
+                                ui.notify(
+                                    "Indexado: "
+                                    f"{result.get('pages_processed', 0)} págs · "
+                                    f"{result.get('chunks_indexed', 0)} chunks · "
+                                    f"OCR Flash: {result.get('ocr_pages', 0)}",
+                                    type="positive",
+                                    timeout=9000,
+                                )
+                                keeper_panel.refresh()
+                                return
                             ok = await run.io_bound(
                                 update_reference_catalog_status,
                                 catalog_id,
@@ -285,7 +499,14 @@ def render_library_keeper_section() -> None:
                             delete_catalog_dialog.open()
 
                         with ui.row().classes(_CATALOG_ROW_GRID):
-                            ui.label(str(catalog.get("title") or "—")).classes("text-xs break-all")
+                            with ui.column().classes("gap-0"):
+                                ui.label(str(catalog.get("title") or "—")).classes("text-xs break-all")
+                                qsum = str(catalog.get("quality_summary") or "").strip()
+                                if qsum:
+                                    ui.html(
+                                        f"<span class='text-[11px] font-sans {_CH_MUTED}'>"
+                                        f"{html.escape(qsum)}</span>"
+                                    )
                             ui.label(
                                 f"{catalog.get('brand_norm') or '—'} / "
                                 f"{catalog.get('category_norm') or '—'}"
@@ -298,8 +519,11 @@ def render_library_keeper_section() -> None:
                             ui.label(cat_status.upper()).classes("micro-coord")
                             with ui.row().classes("gap-1 flex-wrap"):
                                 if cat_status != "approved":
+                                    approve_label = (
+                                        "APROBAR E INDEXAR" if needs_index else "APROBAR"
+                                    )
                                     editorial_button(
-                                        "APROBAR",
+                                        approve_label,
                                         on_click=approve_catalog,
                                         small=True,
                                     )
